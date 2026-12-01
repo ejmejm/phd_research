@@ -650,3 +650,20 @@ class PrioritizedOutputs(PruneAndMove):
         priority = self.priority(network)
         output_chances = jnp.where(priority.sum() > 0, priority + priority.mean(), 1.0)
         return jnp.concatenate([jnp.ones(self.n_ltus), output_chances])
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Step 4: learning speed, from learning_speed/
+# --------------------------------------------------------------------------------------------------------------------
+
+class FastBias(PrioritizedOutputs):
+    """Step 4: a new LTU's bias starts at the new-weight step size, as its input weights do, not at Autostep's initial
+    step size.
+
+    add_units  wire also gives each new LTU's bias new_weight_step_size.
+    """
+
+    def wire(self, network: Network, key: PRNGKeyArray, removed: Bool[Array, 'ltus'], new: Bool[Array, 'ltus'],
+             at_random: bool) -> Network:
+        network = super().wire(network, key, removed, new, at_random)
+        return self.connect(network, new[:, None] & (jnp.arange(self.n_layer_inputs) == self.n_layer_inputs - 1))

@@ -11,15 +11,15 @@ class SparseTargetNetwork:
     1000 standard normal inputs and `depths` hidden depths of `width` target LTUs. Each target LTU reads 10 distinct
     units of lower depths: a lower depth chosen uniformly (the inputs are depth 0), then a unit of that depth. Each of
     the 100 outputs reads `output_fan_in` target LTUs the same way. All weights are N(0, 1). Each target LTU's
-    threshold makes it fire 30% of the time. Each output is scaled to zero mean and unit variance, multiplied by
+    threshold makes it fire `firing_rate` of the time (30% by default). Each output is scaled to zero mean and unit variance, multiplied by
     `signal`, and gets noise of std `noise_std`. `signal` and `noise_std` are numbers or one value per output.
     """
     n_inputs, n_outputs = 1000, 100
-    fan_in, firing_rate = 10, 0.3
+    fan_in = 10
 
     def __init__(self, noise_std: ArrayLike = 1.0, signal: ArrayLike = 1.0, depths: int = 3, width: int = 20,
-                 output_fan_in: int = 10, seed: int = 123):
-        self.noise_std, self.signal = noise_std, signal
+                 output_fan_in: int = 10, firing_rate: float = 0.3, seed: int = 123):
+        self.noise_std, self.signal, self.firing_rate = noise_std, signal, firing_rate
         self.depths, self.width = depths, width
         key = jax.random.PRNGKey(seed)
         n_hidden = self.depths * self.width

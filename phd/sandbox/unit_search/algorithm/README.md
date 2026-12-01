@@ -9,7 +9,9 @@ change that shows why the new rule is needed.
    a fully connected network with network Autostep.
 2. Pruning and depth (`../pruning_and_depth/`): to do.
 3. Output prioritization (`../output_prioritization/`): to do.
-4. Connection slots (`../connection_slots/`): to do.
+4. Learning speed (`../learning_speed/`): a new LTU's bias starts at the new-weight step size, as its input
+   weights do.
+5. Connection slots (`../connection_slots/`): to do.
 
 **Code.** `algorithms.py` has one equinox class per step, and the static fields of each class are its
 hyperparameters. The base class `Algorithm` holds network Autostep (`learn_step`) and the main loop (`run`), which
