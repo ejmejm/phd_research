@@ -22,6 +22,20 @@ The corrupted-signal problem where one target weight flips sign every `FLIP_PERI
 
 - `sign_flips.ipynb` — the corrupted-signal methods on this nonstationary version.
 
+## learned_features/
+Each candidate is an LTU on 29 fixed random inputs that must learn before it is useful; the target is a ±1-weighted
+sum of 10 sparse target LTUs. The learner keeps 30 LTUs.
+
+- `learned_features.ipynb` — static LTUs vs. the sign rule with weakest-LTU replacement vs. the improvement test of
+  `../unit_search/connection_slots/`.
+
+## input_search/
+30 fixed LTUs of 8 input slots each search over their own input connections; 200 inputs, of which 10 disjoint
+target LTUs read 40.
+
+- `input_search.ipynb` — static inputs and the correct inputs vs. the band rule (`Sifting`) vs. per-LTU candidate
+  connections kept by the improvement test, with the share of active connections on relevant inputs and on one target.
+
 ## networks/
 Feature sifting in a two-layer network on parallel MNIST: every unit runs the CI test on its own input slots.
 

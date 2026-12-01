@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phd"
+version = "0.4.0"
+description = "Research for my PhD, mainly on the discovery problem"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Edan Meyer", email = "ejmejm98@gmail.com"}]
+dependencies = [
+    "filelock==3.15.4",
+    "hydra-core==1.3.2",
+    "mlflow==3.7.0",
+    "numpy==2.1.2",
+    "optuna==4.6.0",
+    "torch>=2.6",
+    "tqdm==4.67.1",
+    "wandb==0.19.8",
+    "comet_ml==3.49.10",
+    "opencv-python>=4.12",
+    "jax[cuda12]>=0.6.2",
+    "jaxtyping==0.3.2",
+    "equinox>=0.13.0",
+    "etils==1.12.2",
+    "mlflow-sweeper",
+    "optax>=0.2.9",
+    "torchvision>=0.29.2",
+    "seaborn>=0.13.2",
+    "ipykernel>=7.3.0",
+    "ipywidgets>=8.1.9",
+    "ipython>=8.39.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ejmejm/phd_research"
+
+[project.scripts]
+comet_sweep = "phd.research_utils.scripts.comet_sweep:main"
+comet_upload = "phd.research_utils.scripts.comet_upload:main"
+comet_download = "phd.research_utils.scripts.comet_download:main"
+comet_delete = "phd.research_utils.scripts.comet_delete:main"
+mlflow_sweep = "phd.research_utils.scripts.mlflow_sweep:main"
+
+[tool.setuptools.packages.find]
+include = ["phd*"]
+
+[tool.uv.sources]
+mlflow-sweeper = {git = "https://github.com/ejmejm/mlflow-sweeper"}
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

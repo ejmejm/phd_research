@@ -79,6 +79,22 @@ LTU, at 31 connections each. Half of each freed amount goes to a connection buck
 - **prune_units**: as in `OutputBudget`.
 - **add_units**: as in `OutputBudget` (`Sifting`) or `SoftCandidates` (`SiftingSoftCandidates`).
 
+### Improvement test (`ImprovementTest`, notebook 3, proposed)
+
+A new LTU's link from the output starts as a candidate, with no weight and no effect on the prediction. The LTU learns
+through its shadow weight. Candidate and established LTUs both cost 31 connections from the unit bucket.
+
+- **prune_connections**: as in `OutputBudget`. A promoted link has no stored sign until its first check.
+- **add_connections**: as in `OutputBudget`.
+- **prune_units** (every 10k steps): as in `OutputBudget`, but it ranks only the established LTUs whose link has a
+  stored sign.
+- **add_units** (every step, while the unit bucket has room): as in `OutputBudget`, but the link is a candidate.
+- **The candidate test** (every step): each candidate tracks signal = E[δ · standardized activation], with one shared
+  step size α that Autostep adapts. A candidate is kept while it is younger than about 1/α steps, or while its signal
+  is still detectably improving. Otherwise it is promoted if |signal| > 3 bands, and its LTU is removed if
+  |signal| < 1 band. A promoted link starts at weight 0 with a step size of 0.03.
+- **Ablations**: (a) no improvement test, (b) no grace period.
+
 ## Agreed environment
 
 - Each example has 108 independent Gaussian inputs, with mean zero and variance one.

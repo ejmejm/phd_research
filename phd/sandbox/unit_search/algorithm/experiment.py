@@ -52,7 +52,7 @@ def plot(rmse, problem, title, window=1_000):
     outputs' noise stds."""
     floor = np.sqrt(np.mean(np.square(problem.noise_std)))
     fig, ax = plt.subplots(figsize=(9, 5), layout='constrained')
-    for (label, values), color in zip(rmse.items(), ['tab:red', 'tab:blue', 'tab:green', 'tab:orange']):
+    for (label, values), color in zip(rmse.items(), ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple']):
         steps = (np.arange(values.shape[1]) + 1) * window
         ax.plot(steps / 1000, values.mean(0), color=color, lw=1, label=label)
     ax.axhline(floor, color='black', ls=':', label='noise: the lowest RMSE possible')
@@ -95,7 +95,7 @@ def plot_new_parents(records, problem, title, unit_period=10_000, bins=5, period
 def plot_sizes(records, title, connection_period=1_000):
     """Mean over seeds of the number of LTUs and of the connections that count against the budget, against steps."""
     fig, axes = plt.subplots(1, 2, figsize=(12, 4), layout='constrained')
-    for (label, method_records), color in zip(records.items(), ['tab:red', 'tab:blue', 'tab:green', 'tab:orange']):
+    for (label, method_records), color in zip(records.items(), ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple']):
         for ax, name in zip(axes, ['ltus', 'connections']):
             values = method_records[name]
             steps = (np.arange(values.shape[1]) + 1) * connection_period

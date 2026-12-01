@@ -206,9 +206,16 @@ class OutputBudget(PruneAndMove):
             ltus=self.reset(network.ltus, ltu_cut, 0.0)._replace(connections=network.ltus.connections & ~ltu_cut),
             outputs=self.reset(network.outputs, output_cut, 0.0)._replace(
                 connections=network.outputs.connections & ~output_cut))
-        read = (cut.outputs.connections[:, self.ltu_activation_idxs].any(0)
-                | cut.ltus.connections[:, self.ltu_activation_idxs].any(0))
-        return self.split_freed(network, self.empty(cut, (cut.depth > 0) & ~read))
+        return self.split_freed(network, self.empty(cut, (cut.depth > 0) & ~self.read_ltus(cut)))
+
+    def output_sources(self, network) -> Bool[Array, 'ltus']:
+        """The LTUs that the output's add_connections may draw."""
+        return network.depth > 0
+
+    def read_ltus(self, network) -> Bool[Array, 'ltus']:
+        """The LTUs that some unit reads."""
+        return (network.outputs.connections[:, self.ltu_activation_idxs].any(0)
+                | network.ltus.connections[:, self.ltu_activation_idxs].any(0))
 
     # --- add_connections ---
 
@@ -221,8 +228,8 @@ class OutputBudget(PruneAndMove):
         new = self.draw(ltu_key, open_, missing)
         ltus = self.reset(ltus, new, 0.0)._replace(connections=ltus.connections | new)
 
-        exists = jnp.concatenate([jnp.ones(self.n_inputs, bool), network.depth > 0, jnp.zeros(1, bool)])
-        open_ = exists[None] & ~outputs.connections
+        sources = jnp.concatenate([jnp.ones(self.n_inputs, bool), self.output_sources(network), jnp.zeros(1, bool)])
+        open_ = sources[None] & ~outputs.connections
         bucket = self.budget - self.owned(network) - network.slots.unit_bucket
         n_open = open_.sum(1)
         new = self.draw(output_key, open_, jnp.minimum(jnp.floor(bucket), n_open))
@@ -357,3 +364,228 @@ class Sifting(OutputBudget):
 
 class SiftingSoftCandidates(Sifting, SoftCandidates):
     """SoftCandidates with the connection pruning of Sifting."""
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Candidate LTUs, kept by an improvement test
+# --------------------------------------------------------------------------------------------------------------------
+
+N_AGE_BINS = 20   # event ages are counted in bins [0, 1), [1, 3), [3, 7), ..., by floor(log2(age + 1))
+
+
+class CandidateTraces(NamedTuple):
+    """What ImprovementTest keeps for the output's candidate links."""
+    candidate: Bool[Array, 'ltus']           # the output's link to the LTU is a candidate
+    signal: Float[Array, 'ltus']             # a candidate's estimate of E[delta * activation]
+    h: Float[Array, 'ltus']                  # a trace of signal's prediction errors
+    age: Float[Array, 'ltus']                # a candidate's maturity, 1 - prod (1 - alpha)^2
+    band: Float[Array, 'ltus']               # a dead candidate's std of signal at the candidate's age
+    log_step_size: Float[Array, '']          # log of the shared alpha
+    normalizer: Float[Array, '']             # Autostep's v for alpha
+    noise: Float[Array, '']                  # running mean of delta^2, before bias correction
+    noise_weight: Float[Array, '']           # the bias correction of noise
+    created: Int[Array, 'ltus']              # the step at which each LTU was created
+    promoted: Int[Array, 'ltus']             # the step at which each LTU's link was promoted
+    event_ages: Float[Array, '4 bins']       # counts of event ages, for the kinds of EVENTS
+    event_age_sums: Float[Array, '4']        # sums of the event ages
+
+
+EVENTS = ('candidate pruned (age since creation)', 'candidate promoted (age since creation)',
+          'promoted LTU removed by the sign rule (age since promotion)',
+          'promoted LTU removed by prune_units (age since promotion)')
+
+
+class ImprovementTest(OutputBudget):
+    """OutputBudget in which a new LTU's link from the output starts as a candidate: no weight and no effect on the
+    prediction. The LTU still learns through its shadow weight. Candidate and established links cost the same
+    (initial_fan_in + 1 connections per LTU), from the unit bucket.
+
+    Every step, with delta the output's dL/d(pre-activation) and o_i the standardized activation of candidate LTU i:
+        noise    <- noise + alpha (delta^2 - noise), bias-corrected by a weight that moves the same way
+        e_i      =  delta o_i - signal_i
+        alpha    <- Autostep on one log step size, driven by mean_i e_i h_i (h_i from before this step)
+        signal_i <- signal_i + alpha e_i;  h_i <- (1 - alpha) h_i + alpha e_i
+        age_i    <- 1 - (1 - alpha)^2 (1 - age_i);  band_i = sqrt(alpha noise age_i / 2)
+    and then each candidate is kept while age_i < 0.86 (grace_period) or h_i sign(signal_i) > confidence band_i
+    (improvement_test). Otherwise it is promoted if |signal_i| > promote_confidence band_i, pruned (the LTU is
+    removed) if |signal_i| < confidence band_i, and kept if neither. A promoted link starts at weight 0 at the
+    new-weight step size, with no stored sign, so the sign rule tests it from its second check. New candidate LTUs are
+    drawn every step, while the unit bucket has room.
+
+    prune_units ranks only the established LTUs whose link has a stored sign.
+    """
+    confidence: float = eqx.field(static=True, default=1.0)
+    promote_confidence: float = eqx.field(static=True, default=3.0)
+    grace_period: bool = eqx.field(static=True, default=True)
+    improvement_test: bool = eqx.field(static=True, default=True)
+
+    def new_network(self, depth, ltu_weights, ltu_connections, output_connections):
+        network = super().new_network(depth, ltu_weights, ltu_connections, output_connections)
+        zeros, scalar = jnp.zeros(self.n_ltus), jnp.zeros(())
+        traces = CandidateTraces(
+            jnp.zeros(self.n_ltus, bool), zeros, zeros, zeros, zeros, jnp.log(jnp.array(self.initial_step_size)),
+            scalar, scalar, scalar, jnp.zeros(self.n_ltus, int), jnp.zeros(self.n_ltus, int),
+            jnp.zeros((len(EVENTS), N_AGE_BINS)), jnp.zeros(len(EVENTS)))
+        return network._replace(slots=network.slots._replace(traces=traces))
+
+    def candidates(self, network) -> Bool[Array, 'ltus']:
+        return network.slots.traces.candidate & (network.depth > 0)
+
+    def owned(self, network) -> Int[Array, '']:
+        return super().owned(network) + self.candidates(network).sum()
+
+    def n_connections(self, network) -> Int[Array, '']:
+        return super().n_connections(network) + self.candidates(network).sum()
+
+    def read_ltus(self, network) -> Bool[Array, 'ltus']:
+        return super().read_ltus(network) | self.candidates(network)
+
+    def output_sources(self, network) -> Bool[Array, 'ltus']:
+        """Not the candidate LTUs: the output reads them only through promotion."""
+        return super().output_sources(network) & ~self.candidates(network)
+
+    def log_events(self, network, kind: int, happened: Bool[Array, 'ltus'], since: Int[Array, 'ltus']):
+        """Counts the ages network.step - since of the LTUs where `happened`, as events of kind EVENTS[kind]."""
+        traces = network.slots.traces
+        ages = (network.step - since).astype(float)
+        bins = jnp.clip(jnp.floor(jnp.log2(ages + 1)).astype(int), 0, N_AGE_BINS - 1)
+        counts = jnp.zeros(N_AGE_BINS).at[bins].add(happened)
+        traces = traces._replace(event_ages=traces.event_ages.at[kind].add(counts),
+                                 event_age_sums=traces.event_age_sums.at[kind].add((ages * happened).sum()))
+        return network._replace(slots=network.slots._replace(traces=traces))
+
+    def log_removed(self, before, after, kind: int):
+        """Counts the established LTUs of `before` that `after` no longer has, by their age since promotion."""
+        removed = (before.depth > 0) & (after.depth == 0) & ~before.slots.traces.candidate
+        return self.log_events(after, kind, removed, before.slots.traces.promoted)
+
+    # --- the test, every step ---
+
+    def update_measures(self, network, pre_activation_gradients, layer_inputs):
+        network = super().update_measures(network, pre_activation_gradients, layer_inputs)
+        traces = network.slots.traces
+        candidates = self.candidates(network)
+        alpha = jnp.exp(traces.log_step_size)
+        delta = pre_activation_gradients[self.n_ltus]
+        noise = traces.noise + alpha * (delta ** 2 - traces.noise)
+        noise_weight = traces.noise_weight + alpha * (1 - traces.noise_weight)
+
+        errors = delta * layer_inputs[self.ltu_activation_idxs] - traces.signal
+        meta = jnp.sum(jnp.where(candidates, errors * traces.h, 0.0)) / jnp.maximum(candidates.sum(), 1)
+        normalizer = jnp.maximum(jnp.abs(meta), traces.normalizer + alpha / 1e4 * (jnp.abs(meta) - traces.normalizer))
+        log_step_size = traces.log_step_size + jnp.where(normalizer > 0, self.meta_step_size * meta / normalizer, 0.0)
+        log_step_size = jnp.minimum(log_step_size, 0.0)   # Autostep's bound: alpha * (input = 1)^2 <= 1
+        alpha = jnp.exp(log_step_size)
+
+        signal = jnp.where(candidates, traces.signal + alpha * errors, 0.0)
+        h = jnp.where(candidates, (1 - alpha) * traces.h + alpha * errors, 0.0)
+        age = jnp.where(candidates, 1 - (1 - alpha) ** 2 * (1 - traces.age), 0.0)
+        band = jnp.sqrt(alpha * noise / jnp.maximum(noise_weight, 1e-30) * age / 2)
+
+        keep = jnp.zeros(self.n_ltus, bool)
+        if self.grace_period:
+            keep = keep | (age < 0.86)
+        if self.improvement_test:
+            keep = keep | (h * jnp.sign(signal) > self.confidence * band)
+        promote = candidates & ~keep & (jnp.abs(signal) > self.promote_confidence * band)
+        prune = candidates & ~keep & ~promote & (jnp.abs(signal) < self.confidence * band)
+
+        network = network._replace(slots=network.slots._replace(traces=traces._replace(
+            signal=signal, h=h, age=age, band=band, log_step_size=log_step_size, normalizer=normalizer, noise=noise,
+            noise_weight=noise_weight)))
+        network = self.log_events(network, 0, prune, traces.created)
+        network = self.log_events(network, 1, promote, traces.created)
+        network = self.promote(network, promote)
+        network = self.split_freed(network, self.empty(network, prune))
+        units_key, key = jax.random.split(network.slots.key)
+        network = network._replace(slots=network.slots._replace(key=key))
+        return self.add_units(network, units_key, network.depth == 0)
+
+    def promote(self, network, promoted: Bool[Array, 'ltus']):
+        """The output reads the promoted LTUs from weight 0 at the new-weight step size. Their stored sign stays 0."""
+        links = jnp.zeros_like(network.outputs.connections).at[:, self.ltu_activation_idxs].set(promoted[None])
+        outputs = self.reset(network.outputs, links, 0.0)
+        step_sizes = jnp.where(links, jnp.log(self.new_weight_step_size), outputs.optimizer_state.beta)
+        outputs = outputs._replace(connections=outputs.connections | links,
+                                   optimizer_state=outputs.optimizer_state._replace(beta=step_sizes))
+        traces = network.slots.traces
+        traces = traces._replace(candidate=traces.candidate & ~promoted,
+                                 promoted=jnp.where(promoted, network.step, traces.promoted))
+        return network._replace(outputs=outputs, slots=network.slots._replace(traces=traces))
+
+    # --- the other structure changes ---
+
+    def prune_connections(self, network):
+        return self.log_removed(network, super().prune_connections(network), 2)
+
+    def prune_units(self, network):
+        """The replaced_fraction of the established LTUs whose link has a stored sign, with the lowest utility."""
+        link_signs = network.slots.output_signs[0, self.ltu_activation_idxs]
+        eligible = (network.depth > 0) & ~network.slots.traces.candidate & (link_signs != 0)
+        rank = jnp.argsort(jnp.argsort(jnp.where(eligible, network.utility, jnp.inf)))
+        removed = eligible & (rank < jnp.round(self.replaced_fraction * eligible.sum()))
+        pruned = self.log_removed(network, self.split_freed(network, self.empty(network, removed)), 3)
+        return pruned, pruned.depth == 0
+
+    def empty(self, network, removed: Bool[Array, 'ltus']):
+        """As in OutputBudget, and the removed LTUs' candidate traces start over."""
+        network = super().empty(network, removed)
+        traces = network.slots.traces
+        traces = traces._replace(candidate=traces.candidate & ~removed,
+                                 **{name: jnp.where(removed, 0.0, getattr(traces, name))
+                                    for name in ('signal', 'h', 'age', 'band')})
+        return network._replace(slots=network.slots._replace(traces=traces))
+
+    def wire(self, network, key: PRNGKeyArray, removed: Bool[Array, 'ltus'], new: Bool[Array, 'ltus'],
+             at_random: bool):
+        """As in OutputBudget, but the output's link to a new LTU is a candidate."""
+        network = super().wire(network, key, removed, new, at_random)
+        columns = jnp.zeros(self.n_layer_inputs, bool).at[self.ltu_activation_idxs].set(new)
+        traces = network.slots.traces
+        traces = traces._replace(candidate=traces.candidate | new,
+                                 created=jnp.where(new, network.step, traces.created),
+                                 **{name: jnp.where(new, 0.0, getattr(traces, name))
+                                    for name in ('signal', 'h', 'age', 'band')})
+        return network._replace(outputs=network.outputs._replace(connections=network.outputs.connections & ~columns),
+                                slots=network.slots._replace(traces=traces))
+
+    # --- the main loop, with more records ---
+
+    def record(self, network) -> dict:
+        """What run records at the end of each connection period."""
+        traces = network.slots.traces
+        exists = network.depth > 0
+        return dict(ltus=exists.sum(), connections=self.n_connections(network),
+                    candidates=self.candidates(network).sum(), established=(exists & ~traces.candidate).sum(),
+                    step_size=jnp.exp(traces.log_step_size), signal=traces.signal, band=traces.band,
+                    is_candidate=self.candidates(network), is_established=exists & ~traces.candidate,
+                    created=traces.created)
+
+    def run(self, problem, key: PRNGKeyArray, steps: int):
+        """As Algorithm.run, with the records of `record` at the end of each connection period (after the unit
+        changes at the end of a unit period), and the final event counts: event_ages and event_age_sums."""
+        structure_key, key = jax.random.split(key)
+        network = self.init(structure_key)
+
+        def learn_connection_period(network, key):
+            network, squared_errors = jax.lax.scan(
+                lambda network, key: self.learn_step(network, *problem.sample(key)), network,
+                jax.random.split(key, self.connection_period))
+            network = self.change_connections(network)
+            return network, (squared_errors.reshape(-1, self.window).mean(1), self.record(network))
+
+        def learn_unit_period(network, inputs):
+            index, keys = inputs
+            network, (mean_squared_errors, records) = jax.lax.scan(learn_connection_period, network, keys)
+            network, _ = self.change_units(network, jax.random.fold_in(structure_key, index))
+            records = jax.tree.map(lambda period, last: period.at[-1].set(last), records, self.record(network))
+            return network, (mean_squared_errors, records)
+
+        n_unit_periods = steps // self.unit_period
+        keys = jax.random.split(key, (n_unit_periods, self.unit_period // self.connection_period))
+        network, (mean_squared_errors, records) = jax.lax.scan(
+            learn_unit_period, network, (jnp.arange(n_unit_periods), keys))
+        records = jax.tree.map(lambda values: values.reshape(-1, *values.shape[2:]), records)
+        traces = network.slots.traces
+        records |= dict(event_ages=traces.event_ages, event_age_sums=traces.event_age_sums)
+        return mean_squared_errors.reshape(-1), records, network
