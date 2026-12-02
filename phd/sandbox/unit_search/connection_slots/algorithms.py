@@ -308,6 +308,7 @@ class SiftingTraces(NamedTuple):
     """What Sifting keeps, for the LTUs then the output."""
     log_immaturity: Float[Array, 'units layer_inputs']   # log(1 - maturity) of each connection, 0 at its creation
     delta_squared: Float[Array, 'units']                 # running mean of dL/d(pre-activation)^2, before bias correction
+    weight: Float[Array, 'units']                        # the bias correction of delta_squared: 0 for a new unit
 
 
 class Sifting(OutputBudget):
@@ -316,14 +317,14 @@ class Sifting(OutputBudget):
     of the LTUs and the output (not the biases) is cut if |w| + |h| is below the bound that a dead weight's stays under
     68% of the time at the same age: sqrt(alpha E[delta^2] / 2 * m) (1.61 + 0.39 (1 - m)^0.75). delta is the unit's
     dL/d(pre-activation), E[delta^2] its running mean (bias-corrected), and m the connection's maturity before this
-    step. m = 1 - prod_k (1 - alpha_k c_k)^2, with c_k = 1 - (1 - running_average_rate)^k. The cuts then act as in
-    OutputBudget: an LTU that the output stops reading is removed, and the freed connections go to the buckets. A new
-    LTU starts with E[delta^2] = 0."""
+    step. m = 1 - prod_k (1 - alpha_k c_k)^2, with c_k = 1 - (1 - running_average_rate)^k at the unit's k-th step. The
+    cuts then act as in OutputBudget: an LTU that the output stops reading is removed, and the freed connections go to
+    the buckets. A new LTU starts with E[delta^2], its bias correction and its clock at 0."""
 
     def new_network(self, depth, ltu_weights, ltu_connections, output_connections):
         network = super().new_network(depth, ltu_weights, ltu_connections, output_connections)
         n_units = self.n_ltus + self.n_outputs
-        traces = SiftingTraces(jnp.zeros((n_units, self.n_layer_inputs)), jnp.zeros(n_units))
+        traces = SiftingTraces(jnp.zeros((n_units, self.n_layer_inputs)), jnp.zeros(n_units), jnp.zeros(n_units))
         return network._replace(slots=network.slots._replace(traces=traces))
 
     def prune_connections(self, network):
@@ -334,7 +335,7 @@ class Sifting(OutputBudget):
         traces = network.slots.traces
         rate = self.running_average_rate
         delta_squared = traces.delta_squared + rate * (pre_activation_gradients ** 2 - traces.delta_squared)
-        warmed = -jnp.expm1(network.step * jnp.log1p(-rate))   # 1 - (1 - rate)^step
+        weight = traces.weight + rate * (1 - traces.weight)    # 1 - (1 - rate)^k, k the unit's steps
         layers = (network.ltus, network.outputs)
         weights, connections = (jnp.concatenate([getattr(layer, name) for layer in layers])
                                 for name in ('weights', 'connections'))
@@ -342,23 +343,26 @@ class Sifting(OutputBudget):
                          for name in ('h', 'beta'))
         step_sizes = jnp.exp(step_sizes)
         log_immaturity = traces.log_immaturity
-        bound = (jnp.sqrt(step_sizes * (delta_squared / warmed)[:, None] / 2 * -jnp.expm1(log_immaturity))
+        bound = (jnp.sqrt(step_sizes * (delta_squared / weight)[:, None] / 2 * -jnp.expm1(log_immaturity))
                  * (1.61 + 0.39 * jnp.exp(0.75 * log_immaturity)))
         cut = (connections & (jnp.abs(weights) + jnp.abs(h) < bound)).at[:, -1].set(False)
         network = self.cut(network, cut[:self.n_ltus], cut[self.n_ltus:])
         connections = jnp.concatenate([network.ltus.connections, network.outputs.connections])
-        log_immaturity = jnp.where(connections, log_immaturity + 2 * jnp.log1p(-jnp.minimum(step_sizes * warmed, 1.0)),
-                                   0.0)
-        return network._replace(slots=network.slots._replace(traces=SiftingTraces(log_immaturity, delta_squared)))
+        log_immaturity = jnp.where(connections, log_immaturity + 2 * jnp.log1p(-jnp.minimum(
+            step_sizes * weight[:, None], 1.0)), 0.0)
+        return network._replace(slots=network.slots._replace(traces=SiftingTraces(log_immaturity, delta_squared,
+                                                                                  weight)))
 
     def empty(self, network, removed: Bool[Array, 'ltus']):
-        """As in OutputBudget, and the removed LTUs' connections in and out lose their maturity."""
+        """As in OutputBudget, and the removed LTUs' connections in and out lose their maturity. The removed LTUs'
+        E[delta^2] and its bias correction start over."""
         network = super().empty(network, removed)
         columns = jnp.zeros(self.n_layer_inputs, bool).at[self.ltu_activation_idxs].set(removed)
         rows = jnp.append(removed, jnp.zeros(self.n_outputs, bool))
         traces = network.slots.traces
         traces = traces._replace(log_immaturity=jnp.where(rows[:, None] | columns[None], 0.0, traces.log_immaturity),
-                                 delta_squared=jnp.where(rows, 0.0, traces.delta_squared))
+                                 delta_squared=jnp.where(rows, 0.0, traces.delta_squared),
+                                 weight=jnp.where(rows, 0.0, traces.weight))
         return network._replace(slots=network.slots._replace(traces=traces))
 
 

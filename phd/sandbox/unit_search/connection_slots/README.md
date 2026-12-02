@@ -1,5 +1,16 @@
 # Connection Slots
 
+**How can a unit search for useful connections within a fixed connection budget?**
+The original method tracked every possible input for each hidden unit. The new method counts every connection it tests
+and every connection it uses. When a unit releases a slot, it can test another connection.
+
+A fixed connection budget still permits a fixed pool of hidden units. In output prioritization, the network decided
+where to place each new unit. Here, each unit can use part of its budget to create a child. These local decisions
+determine when children appear and how many hidden units the network has.
+
+**Can a unit use one rule to test connections from both existing sources and new children?**
+In both cases, the unit tests the connection through which the source would contribute to its prediction.
+
 ## Methods of notebooks 1 and 2
 
 All methods have 1 depth of LTUs and one output, and a budget of `MAX_CONNECTIONS` (2048). The biases never count.
@@ -169,3 +180,20 @@ Every tracked LTU with a shadow reverses its feature at every reversal. Search m
 With small initial steps, the error then barely rises at later reversals.
 
 Earlier notebooks and their notes are in `old/`.
+
+## Future idea: one candidate test without a time threshold
+
+The unified test of notebook 8e waits until a candidate's age reaches `MATURE` before it decides. Before that age, a
+few samples have heavy tails, and "inside 1 band" is only a lack of evidence of use, not evidence of no use. No test can
+show that a signal is exactly 0. A test can only show that |μ| is below some smallest useful signal m.
+
+A useless weight at step size η adds a loss of about η E[δ²] / 4. A useful weight with signal μ removes about μ² / 2
+(for unit-variance inputs). So a weight pays for its noise when |μ| > m = sqrt(η E[δ_i²] / 2), with η the new-weight
+step size (0.03). At α = 1e-3, m is about 5.5 full-age bands.
+
+With m, one test serves both decisions every step from age 0. It uses the bias-corrected estimate
+ŝ = s / (1 − (1 − α)^t), whose band is band_s / (1 − (1 − α)^t). Promote when the whole CI of ŝ is above m, remove
+when it is below m, and else wait. The early CI is wide, so the test waits by itself and needs no time threshold.
+
+Open points: Autostep later shrinks a useless weight's step size, so η overstates the long-run cost. Clip each δ·x
+sample if the early heavy tails still cause false promotions.
