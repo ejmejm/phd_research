@@ -6,7 +6,7 @@ noise through a per-candidate noise coefficient drawn uniformly from [0, 1], so 
 pool is a *continuum* of partial views and a learner can make steady progress by trading a
 noisier feature for a slightly cleaner one. Here a draw is a coin flip instead: with probability
 ``clean_prob`` the candidate is an **exact, uncorrupted copy** of one of the true signals, and
-otherwise it is an **independent uniform draw** over the same range, carrying no information at
+otherwise it is an **independent standard normal draw**, carrying no information at
 all. Nothing sits in between.
 
 That makes the search discrete. There is no gradient of feature quality to follow and no way to
@@ -33,8 +33,8 @@ pose meaningfully different problems:
 
 Either way a signal may go uncovered indefinitely. An optimal predictor needs a copy of all
 ``n_target_features`` signals somewhere among its slots; with ``k`` of them covered the best
-reachable MSE is ``target_noise_std ** 2 + (n_target_features - k) * Var(x)``, since each
-missing signal leaves its own variance in the residual.
+reachable MSE is ``target_noise_std ** 2 + (n_target_features - k)``, since each missing
+signal leaves its own unit variance in the residual.
 """
 
 from typing import Optional, Tuple
@@ -45,20 +45,20 @@ import numpy as np
 from jax import random
 from jaxtyping import Array, Bool, Float, Int
 
-from ..utils import tree_replace
+from ...utils import tree_replace
 
 
 class CleanOrNoiseSiftingTask(eqx.Module):
     """An online feature-selection task whose candidates are either exact signals or pure noise.
 
     A fixed target function generates each sample's label as a weighted sum of
-    ``n_target_features`` true signals drawn uniformly from ``input_bounds``, with weights fixed
-    at +1 or -1 and optional Gaussian noise on the output.
+    ``n_target_features`` true signals drawn from a standard normal, with weights fixed at +1
+    or -1 and normal noise with standard deviation ``target_noise_std`` on the output.
 
     The learner never sees the true signals directly. It observes ``n_learner_features``
     candidate slots, each of which was drawn as either an exact copy of one true signal (with
-    probability ``clean_prob``) or an independent uniform draw over the same range (otherwise).
-    Both look identical in isolation — same range, same marginal distribution — so the only way
+    probability ``clean_prob``) or an independent standard normal draw (otherwise).
+    Both look identical in isolation — same marginal distribution — so the only way
     to tell them apart is by what they predict.
 
     On each ``step`` the learner supplies a ``prune_mask`` marking slots to discard; every marked
@@ -76,7 +76,6 @@ class CleanOrNoiseSiftingTask(eqx.Module):
     clean_prob: float = eqx.field(static=True)
     with_replacement: bool = eqx.field(static=True)
     target_noise_std: float = eqx.field(static=True)
-    input_bounds: Tuple[float, float] = eqx.field(static=True)
     flip_period: int = eqx.field(static=True)
 
     # Dynamic parameters (weights and state)
@@ -92,8 +91,7 @@ class CleanOrNoiseSiftingTask(eqx.Module):
         n_learner_features: int = 20,
         clean_prob: float = 0.05,
         with_replacement: bool = False,
-        target_noise_std: float = 0.0,
-        input_bounds: Tuple[float, float] = (-1.0, 1.0),
+        target_noise_std: float = 1.0,
         flip_period: int = -1,
         key: Optional[random.PRNGKey] = None,
     ):
@@ -102,15 +100,13 @@ class CleanOrNoiseSiftingTask(eqx.Module):
             n_target_features: Number of true signals the target function sums
             n_learner_features: Number of candidate slots the learner observes
             clean_prob: Probability that a drawn candidate is an exact copy of a true signal
-                rather than an independent uniform draw
+                rather than an independent standard normal draw
             with_replacement: Whether a clean candidate may copy a signal another slot already
                 holds. False (the default) draws only from the signals no slot is currently
                 holding, so the learner never accumulates duplicates and a draw that finds every
                 signal taken comes out as noise instead. True reproduces the original task's
                 independent draws.
             target_noise_std: Standard deviation of the observation noise on the target output
-            input_bounds: Bounds of the uniform distribution, shared by the true signals and the
-                distractors so the two are indistinguishable from their values alone
             flip_period: If > 0, the sign of one randomly chosen target weight is flipped every
                 `flip_period` steps (including the first). Disabled when <= 0.
             key: PRNG key for the initial candidates, the teacher, and every redraw
@@ -122,7 +118,6 @@ class CleanOrNoiseSiftingTask(eqx.Module):
         self.clean_prob = clean_prob
         self.with_replacement = with_replacement
         self.target_noise_std = target_noise_std
-        self.input_bounds = tuple(input_bounds)
         self.flip_period = flip_period
         self.step_idx = jnp.array(0, dtype=jnp.int32)
 
@@ -145,9 +140,8 @@ class CleanOrNoiseSiftingTask(eqx.Module):
 
     @property
     def input_variance(self) -> float:
-        """Variance of one uniform input feature, true signal or distractor alike."""
-        low, high = self.input_bounds
-        return (high - low) ** 2 / 12.0
+        """Variance of one standard normal input feature, true signal or distractor alike."""
+        return 1.0
 
     @property
     def max_clean_slots(self) -> int:
@@ -302,15 +296,12 @@ class CleanOrNoiseSiftingTask(eqx.Module):
         )
 
         # The true signals and the target they generate
-        low, high = self.input_bounds
-        target_features = random.uniform(x_key, (self.n_target_features,), minval=low, maxval=high)
+        target_features = random.normal(x_key, (self.n_target_features,))
         target_output = jnp.sum(target_features * weights)
         target_output += random.normal(target_noise_key, ()) * self.target_noise_std
 
-        # A slot is either an exact copy of its signal or an independent draw over the same range
-        distractors = random.uniform(
-            distractor_key, (self.n_learner_features,), minval=low, maxval=high,
-        )
+        # A slot is either an exact copy of its signal or an independent standard normal draw
+        distractors = random.normal(distractor_key, (self.n_learner_features,))
         learner_features = jnp.where(is_clean, target_features[target_idxs], distractors)
 
         return new_state, (learner_features, target_output)

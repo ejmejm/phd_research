@@ -14,13 +14,14 @@ class FeatureSiftingTask(eqx.Module):
     """An online feature-selection ("sifting") regression task.
 
     A fixed target function generates each sample's label as a weighted sum
-    of ``n_target_features`` true features drawn uniformly from [-1, 1], with
-    weights fixed at +1 or -1 (plus optional noise on the target output).
+    of ``n_target_features`` true features drawn from a standard normal, with
+    weights fixed at +1 or -1, plus normal noise with standard deviation
+    ``target_noise_std`` on the target output.
 
     The learner never sees the true features directly. Instead it observes
     ``n_learner_features`` candidate features, each of which is a noisy view of
     one randomly chosen target feature: a feature mixes the true value with
-    pure noise according to its own noise coefficient, so some candidates are
+    standard normal noise according to its own noise coefficient, so some candidates are
     clean and informative while others are mostly (or entirely) noise.
     Multiple candidates may also point at the same target feature, and not
     every target feature is guaranteed to be covered.
@@ -52,7 +53,7 @@ class FeatureSiftingTask(eqx.Module):
         self,
         n_target_features: int = 10,
         n_learner_features: int = 20,
-        target_noise_std: float = 0.0,
+        target_noise_std: float = 1.0,
         flip_period: int = -1,
         key: random.PRNGKey = None,
     ):
@@ -142,13 +143,13 @@ class FeatureSiftingTask(eqx.Module):
         ) 
         
         # Generate target features and output
-        target_features = jax.random.uniform(x_key, (new_state.n_target_features,), minval=-1, maxval=1)
+        target_features = jax.random.normal(x_key, (new_state.n_target_features,))
         target_output = jnp.sum(target_features * new_state.weights)
         target_output += jax.random.normal(target_noise_key, (1,)) * new_state.target_noise_std
         
         # Generate learner features
         learner_features = target_features[new_state.learner_feature_idxs]
-        feature_noise = jax.random.uniform(feature_noise_key, (new_state.n_learner_features,), minval=-1, maxval=1)
+        feature_noise = jax.random.normal(feature_noise_key, (new_state.n_learner_features,))
         learner_features = (1 - new_state.noise_coefficients) * learner_features + new_state.noise_coefficients * feature_noise
         
         return new_state, (learner_features, target_output)
@@ -160,8 +161,9 @@ class FeatureSiftingTaskNP:
     An online feature-selection ("sifting") regression task.
 
     A fixed target function generates each sample's label as a weighted sum
-    of ``n_target_features`` true features drawn uniformly from [-1, 1], with
-    weights fixed at +1 or -1 (plus optional noise on the target output).
+    of ``n_target_features`` true features drawn from a standard normal, with
+    weights fixed at +1 or -1, plus normal noise with standard deviation
+    ``target_noise_std`` on the target output.
 
     The learner never sees the true features directly. Instead it observes
     ``n_learner_features`` candidate features, each of which is a noisy view of
@@ -187,7 +189,7 @@ class FeatureSiftingTaskNP:
         self,
         n_target_features: int = 10,
         n_learner_features: int = 20,
-        target_noise_std: float = 0.0,
+        target_noise_std: float = 1.0,
         flip_period: int = -1,
         seed: Optional[int] = None,
     ):
@@ -264,14 +266,14 @@ class FeatureSiftingTaskNP:
             self.noise_coefficients[prune_mask] = new_noise_coefficients
 
         # Generate target features and output.
-        target_features = self.rng.uniform(-1, 1, size=self.n_target_features)
+        target_features = self.rng.normal(0, 1, size=self.n_target_features)
         target_output = float(np.sum(target_features * self.weights))
         if self.target_noise_std > 0:
             target_output += float(self.rng.normal(0, self.target_noise_std))
 
         # Generate learner features (clean target value mixed with pure noise).
         learner_features = target_features[self.learner_feature_idxs]
-        feature_noise = self.rng.uniform(-1, 1, size=self.n_learner_features)
+        feature_noise = self.rng.normal(0, 1, size=self.n_learner_features)
         learner_features = (
             (1 - self.noise_coefficients) * learner_features
             + self.noise_coefficients * feature_noise
