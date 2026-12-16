@@ -18,7 +18,6 @@ dependencies = [
     "optuna==4.6.0",
     "torch>=2.6",
     "tqdm==4.67.1",
-    "wandb==0.19.8",
     "comet_ml==3.49.10",
     "opencv-python>=4.12",
     "jax[cuda12]>=0.6.2",
@@ -32,6 +31,8 @@ dependencies = [
     "ipykernel>=7.3.0",
     "ipywidgets>=8.1.9",
     "ipython>=8.39.0",
+    "wandb>=0.31.3",
+    "psycopg2-binary>=2.9.13",
 ]
 
 [project.urls]

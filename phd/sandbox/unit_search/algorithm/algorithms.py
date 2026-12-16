@@ -667,3 +667,173 @@ class FastBias(PrioritizedOutputs):
              at_random: bool) -> Network:
         network = super().wire(network, key, removed, new, at_random)
         return self.connect(network, new[:, None] & (jnp.arange(self.n_layer_inputs) == self.n_layer_inputs - 1))
+
+
+SlotNetwork = NamedTuple('SlotNetwork', [
+    *Network.__annotations__.items(),
+    ('pool', jax.Array),        # Candidate and established links, excluding biases.
+    ('signal', jax.Array), ('trend', jax.Array), ('age', jax.Array),
+    ('noise', jax.Array), ('noise_weight', jax.Array), ('output_signs', jax.Array),
+    ('linear_credit', jax.Array), ('child_credit', jax.Array), ('key', jax.Array),
+])
+
+
+class ConnectionSlots(FastBias):
+    """Step 5. Redistribute freed slots by output priority. Each LTU has one parent and 50 input slots."""
+    depths: int = eqx.field(static=True, default=1)
+    pool_size: int = eqx.field(static=True, default=50)
+    alpha: float = eqx.field(static=True, default=1 / 1_000)
+
+    def __check_init__(self):
+        if self.depths != 1 or not 0 < self.initial_fan_in <= self.pool_size <= self.n_inputs:
+            raise ValueError('ConnectionSlots requires one depth and initial_fan_in <= pool_size <= n_inputs.')
+        if self.budget is None or self.max_ltus < self.budget // (self.pool_size + 1):
+            raise ValueError('Reserve enough LTU rows for the shared budget.')
+
+    def init(self, key):
+        depths = jnp.zeros(self.n_ltus, int)
+        weights = jnp.zeros((self.n_ltus, self.n_layer_inputs))
+        outputs = jnp.zeros((self.n_outputs, self.n_layer_inputs), bool).at[:, -1].set(True)
+        base = self.new_network(depths, weights, weights != 0, outputs)
+        zeros = jnp.zeros((self.n_ltus + self.n_outputs, self.n_layer_inputs))
+        rows = jnp.zeros(len(zeros))
+        credit = jnp.zeros(self.n_outputs)
+        network = SlotNetwork(*base, zeros != 0, zeros, zeros, zeros, rows, rows,
+                              jnp.zeros_like(outputs, dtype=float), credit, credit, key)
+        return self.spend(network)
+
+    def n_connections(self, network):
+        return network.pool.sum()
+
+    def update_measures(self, network, gradients, inputs):
+        # Keep FastBias's priority traces. Its dense growth statistic is unused here.
+        priority = super().update_measures(network, gradients, inputs).error_traces
+        established = jnp.concatenate((network.ltus.connections, network.outputs.connections))
+        candidate = network.pool & ~established
+        error = gradients[:, None] * inputs - network.signal
+        rate = self.alpha
+        return network._replace(
+            error_traces=priority,
+            noise=network.noise + rate * (gradients**2 - network.noise),
+            noise_weight=network.noise_weight + rate * (1 - network.noise_weight),
+            signal=jnp.where(candidate, network.signal + rate * error, 0),
+            trend=jnp.where(candidate, (1 - rate) * network.trend + rate * error, 0),
+            age=jnp.where(candidate, 1 - (1 - rate)**2 * (1 - network.age), 0))
+
+    @staticmethod
+    def draw(key, allowed, count):
+        """Uniform draw without replacement, separately for each row."""
+        scores = jnp.where(allowed, jax.random.uniform(key, allowed.shape), -1.0)
+        rank = jnp.argsort(jnp.argsort(-scores, axis=1), axis=1)
+        return allowed & (rank < count)
+
+    def parent_weights(self, network):
+        weights = super().parent_weights(network)
+        fallback = jnp.where(jnp.arange(self.n_layer_inputs) % 2 == 0, 1e-3, -1e-3)
+        return jnp.where(weights == 0, fallback, weights) * network.pool[:self.n_ltus]
+
+    def spend(self, network):
+        allocate, linear, pool_key, wire_key, key = jax.random.split(network.key, 5)
+        # Each unused slot goes to one output. Half-slot balances carry over exactly.
+        free = self.budget - self.n_connections(network) - (
+            network.linear_credit.sum() + network.child_credit.sum()).astype(int)
+        chances = self.parent_chances(network)[self.n_ltus:]
+        draws = jax.random.uniform(allocate, (self.budget,)) * chances.sum()
+        recipients = jnp.minimum(jnp.searchsorted(jnp.cumsum(chances), draws), self.n_outputs - 1)
+        granted = jnp.bincount(recipients, weights=(jnp.arange(self.budget) < free).astype(int),
+                               length=self.n_outputs)
+        linear_credit = network.linear_credit + granted / 2
+        child_credit = network.child_credit + granted / 2
+
+        # Sample only previously live LTUs here. Newborns get only their parent's link.
+        sources = jnp.concatenate((jnp.ones(self.n_inputs, bool), network.depth > 0, jnp.array([False])))
+        output_pool = network.pool[self.n_ltus:]
+        added = self.draw(linear, sources & ~output_pool, jnp.floor(linear_credit)[:, None])
+        output_pool = output_pool | added
+        linear_credit -= added.sum(1)
+
+        cost = self.pool_size + 1
+        births = (child_credit // cost).astype(int)
+        empty = network.depth == 0
+        rank = jnp.cumsum(empty) - 1
+        new = empty & (rank < births.sum())
+        owner = jnp.minimum(jnp.searchsorted(jnp.cumsum(births), rank, side='right'), self.n_outputs - 1)
+        owner_links = (jnp.arange(self.n_outputs)[:, None] == owner) & new
+        output_pool = output_pool.at[:, self.ltu_activation_idxs].set(
+            output_pool[:, self.ltu_activation_idxs] | owner_links)
+        hidden_pool = network.pool[:self.n_ltus]
+        allowed = jnp.broadcast_to(jnp.arange(self.n_layer_inputs) < self.n_inputs, hidden_pool.shape)
+        hidden_pool = jnp.where(new[:, None], self.draw(pool_key, allowed, self.pool_size), hidden_pool)
+        network = network._replace(
+            pool=jnp.concatenate((hidden_pool, output_pool)), key=key, linear_credit=linear_credit,
+            child_credit=child_credit - cost * owner_links.sum(1), depth=jnp.where(new, 1, network.depth),
+            parent=jnp.where(new, self.n_ltus + owner, network.parent),
+            shadow=jnp.where(new, jnp.where(jnp.arange(self.n_ltus) % 2 == 0, 1., -1.), network.shadow))
+        return self.wire(network, wire_key, new, new, at_random=False)
+
+    def release_children(self, network):
+        """If a parent link is gone, transfer the shadow to the strongest established link or release the LTU."""
+        pool = network.pool[self.n_ltus:, self.ltu_activation_idxs]
+        slots = jnp.arange(self.n_ltus)
+        lost = (network.depth > 0) & ~pool[jnp.maximum(network.parent - self.n_ltus, 0), slots]
+        established = network.outputs.connections[:, self.ltu_activation_idxs]
+        weights = network.outputs.weights[:, self.ltu_activation_idxs]
+        owner = jnp.argmax(jnp.where(established, jnp.abs(weights), -jnp.inf), axis=0)
+        transfer = lost & established.any(0)
+        dead = lost & ~transfer
+        network = network._replace(parent=jnp.where(transfer, self.n_ltus + owner, network.parent),
+                                   shadow=jnp.where(transfer, jnp.sign(weights[owner, slots]), network.shadow))
+        network = self.empty(network, dead)
+        dead_sources = jnp.zeros(self.n_layer_inputs, bool).at[self.ltu_activation_idxs].set(dead)
+        dead_rows = jnp.concatenate((dead, jnp.zeros(self.n_outputs, bool)))
+        return network._replace(pool=network.pool & ~dead_rows[:, None] & ~dead_sources,
+                                noise=jnp.where(dead_rows, 0, network.noise),
+                                noise_weight=jnp.where(dead_rows, 0, network.noise_weight),
+                                signs=jnp.where(dead[:, None], 0, network.signs),
+                                output_signs=jnp.where(dead_sources, 0, network.output_signs))
+
+    def change_connections(self, network):
+        established = jnp.concatenate((network.ltus.connections, network.outputs.connections))
+        tested = network.pool & ~established & (network.age >= 0.86)
+        variance = network.noise / jnp.maximum(network.noise_weight, 1e-30)
+        band = jnp.sqrt(self.alpha * variance[:, None] * network.age / 2)
+        promote = tested & (jnp.abs(network.signal) > 4 * band)
+        improving = network.trend * jnp.sign(network.signal) > band / jnp.sqrt(2)
+        discard = tested & ~improving & (jnp.abs(network.signal) < band)
+        # Keep a candidate if every input outside its LTU's pool already has a replacement slot.
+        hidden_discards = discard[:self.n_ltus]
+        can_replace = jnp.cumsum(hidden_discards, axis=1) <= self.n_inputs - self.pool_size
+        discard = discard.at[:self.n_ltus].set(hidden_discards & can_replace)
+        original = network.pool
+        network = self.prune_connections(network)  # A cut LTU input stays in its pool as a candidate.
+        network = self.connect(network, promote[:self.n_ltus])
+        out = network.outputs
+        check = network.step % self.prune_period == 0
+        signs = jnp.sign(out.weights)
+        cut = check & out.connections & (network.output_signs != 0) & (signs != network.output_signs)
+        cut = cut.at[:, -1].set(False)
+        added = promote[self.n_ltus:]
+        out = self.reset(out, cut | added, 0.)
+        out = out._replace(connections=(out.connections & ~cut) | added,
+                           optimizer_state=out.optimizer_state._replace(
+                               beta=jnp.where(added, jnp.log(self.new_weight_step_size), out.optimizer_state.beta)))
+        pool = (original & ~discard).at[self.n_ltus:].set(original[self.n_ltus:] & ~discard[self.n_ltus:] & ~cut)
+        draw_key, key = jax.random.split(network.key)
+        available = (jnp.arange(self.n_layer_inputs) < self.n_inputs) & ~original[:self.n_ltus]
+        refill = self.draw(draw_key, available, discard[:self.n_ltus].sum(1, keepdims=True))
+        pool = pool.at[:self.n_ltus].set(pool[:self.n_ltus] | refill)
+        network = self.release_children(network._replace(
+            outputs=out, pool=pool, key=key,
+            output_signs=jnp.where(check, signs * out.connections, network.output_signs)))
+        # Clear the old evidence before an empty physical slot can acquire a new source.
+        keep = original & network.pool & ~promote
+        network = network._replace(signal=jnp.where(keep, network.signal, 0),
+                                   trend=jnp.where(keep, network.trend, 0), age=jnp.where(keep, network.age, 0))
+        return self.spend(network)
+
+    def change_units(self, network, key):
+        return network, jnp.zeros(self.n_ltus, bool)  # Births occur during change_connections.
+
+    def run(self, problem, key, steps):
+        mse, records, network = super().run(problem, key, steps)
+        return mse, dict(ltus=records['ltus'], connections=records['connections']), network
