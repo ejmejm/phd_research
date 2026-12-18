@@ -34,12 +34,12 @@ RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results'
 N_BINS = 100            # learning curves are means over N_BINS equal windows
 FINAL_FRACTION = 0.1    # nonstationary problems are scored on the last 10% of steps
 
-# name: (task class, task arguments, stationary)
+# name: (task class, task arguments, stationary). Each learner has 20 slots, twice the 10 signals.
 PROBLEMS = {
     'Corrupted signal': (FeatureSiftingTask, {}, True),
     'Clean or noise': (CleanOrNoiseSiftingTask, {'clean_prob': 0.01}, True),
-    'Maturing clean or noise': (MaturingCleanOrNoiseTask, {}, True),
-    'Flipping clean or noise': (FlippingCleanOrNoiseTask, {}, False),
+    'Maturing clean or noise': (MaturingCleanOrNoiseTask, {'n_learner_features': 20}, True),
+    'Flipping clean or noise': (FlippingCleanOrNoiseTask, {'n_learner_features': 20}, False),
     'Maturing flipping corrupted': (MaturingFlippingCorruptedTask, {}, False),
 }
 COLORS = ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple', 'tab:brown', 'tab:pink', 'tab:olive',
@@ -68,35 +68,59 @@ def method_source(cls):
     return ''.join(sources)
 
 
-def run(method, hparams, problem, n_steps, n_seeds):
-    """Mean squared error per window, shape (n_seeds, N_BINS)."""
+def features_found(task):
+    """Clean or noise problems: the number of signals with a clean copy among the slots. Corrupted signal problems:
+    the sum over signals of the highest signal coefficient (1 - noise coefficient) among the slots that read it."""
+    if isinstance(task, CleanOrNoiseSiftingTask):
+        return task.n_covered.astype(float)
+    best = jnp.zeros(task.n_target_features).at[task.learner_feature_idxs].max(1 - task.noise_coefficients)
+    return best.sum()
+
+
+def run(method, configs, problem, n_steps, n_seeds):
+    """Runs each hyperparameter config in configs on the problem, or loads it from the cache. Returns, per config, the
+    mean squared error and the mean features found per window, each of shape (n_seeds, N_BINS).
+
+    The uncached configs run as one batch, vmapped over configs and seeds. A hyperparameter that differs between them
+    reaches init as a traced scalar.
+    """
     task_cls, task_kwargs, _ = PROBLEMS[problem]
-    key = {'source': method_source(method.cls), 'hparams': hparams, 'problem': problem,
-           'task': task_cls.__name__, 'task_kwargs': task_kwargs, 'n_steps': n_steps, 'n_seeds': n_seeds}
-    digest = hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
-    path = os.path.join(RESULTS_DIR, f'{digest}.npz')
-    if os.path.exists(path):
-        return np.load(path)['window_mse']
+    paths = []
+    for hparams in configs:
+        key = {'source': method_source(method.cls), 'hparams': hparams, 'problem': problem,
+               'task': task_cls.__name__, 'task_kwargs': task_kwargs, 'n_steps': n_steps, 'n_seeds': n_seeds}
+        digest = hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
+        paths.append(os.path.join(RESULTS_DIR, f'{digest}.npz'))
+    todo = {path: hparams for path, hparams in zip(paths, configs) if not os.path.exists(path)}
 
-    def run_one_seed(seed_key):
-        task_key, init_key = jax.random.split(seed_key)
-        task = task_cls(**task_kwargs, key=task_key)
-        learner = method.cls.init(hparams, task.n_learner_features, init_key)
+    if todo:
+        batch = list(todo.values())
+        varying = [name for name in batch[0] if len({hparams[name] for hparams in batch}) > 1]
+        batch_values = {name: jnp.array([hparams[name] for hparams in batch]) for name in varying}
 
-        def scan_step(carry, _):
-            task, learner = carry
-            task, (x, y) = task.step(learner.prune_mask)
-            learner, squared_error = learner.step(x, jnp.squeeze(y))
-            return (task, learner), squared_error
+        def run_one(config, seed_key):
+            hparams = {**batch[0], **{name: batch_values[name][config] for name in varying}}
+            task_key, init_key = jax.random.split(seed_key)
+            task = task_cls(**task_kwargs, key=task_key)
+            learner = method.cls.init(hparams, task.n_learner_features, init_key)
 
-        _, squared_errors = jax.lax.scan(scan_step, (task, learner), length=n_steps)
-        return squared_errors.reshape(N_BINS, -1).mean(axis=1)
+            def scan_step(carry, _):
+                task, learner = carry
+                task, (x, y) = task.step(learner.prune_mask)
+                learner, squared_error = learner.step(x, jnp.squeeze(y))
+                return (task, learner), (squared_error, features_found(task))
 
-    seed_keys = jax.random.split(jax.random.PRNGKey(0), n_seeds)
-    window_mse = np.asarray(jax.jit(jax.vmap(run_one_seed))(seed_keys))
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    np.savez(path, window_mse=window_mse)
-    return window_mse
+            _, per_step = jax.lax.scan(scan_step, (task, learner), length=n_steps)
+            return [values.reshape(N_BINS, -1).mean(axis=1) for values in per_step]
+
+        seed_keys = jax.random.split(jax.random.PRNGKey(0), n_seeds)
+        run_batch = jax.jit(jax.vmap(jax.vmap(run_one, in_axes=(None, 0)), in_axes=(0, None)))
+        window_mse, window_found = map(np.asarray, run_batch(jnp.arange(len(batch)), seed_keys))
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        for i, path in enumerate(todo):
+            np.savez(path, window_mse=window_mse[i], window_found=window_found[i])
+
+    return [(np.load(path)['window_mse'], np.load(path)['window_found']) for path in paths]
 
 
 def score(window_mse, stationary):
@@ -112,6 +136,11 @@ def zero_rmse(problem):
     return np.sqrt(task.n_target_features + task.target_noise_std ** 2)
 
 
+def n_signals(problem):
+    task_cls, task_kwargs, _ = PROBLEMS[problem]
+    return task_cls(**task_kwargs).n_target_features
+
+
 def rmse_floor(problem):
     task_cls, task_kwargs, _ = PROBLEMS[problem]
     return task_cls(**task_kwargs).target_noise_std
@@ -124,21 +153,26 @@ class Results:
     curve_seeds: int
     sweep_seeds: int
     curves: dict    # method name: {problem: MSE per window at the defaults, shape (curve seeds, N_BINS)}
+    found: dict     # method name: {problem: features found per window at the defaults, shape (curve seeds, N_BINS)}
     sweeps: dict    # method name: {hparam: {value: {problem: MSE per window, shape (sweep seeds, N_BINS)}}}
 
 
-def compute(methods, n_steps=300_000, curve_seeds=5, sweep_seeds=5):
-    """Runs every method at its defaults and at each swept value (the rest at default), or loads the cached runs."""
-    curves, sweeps = {}, {}
+def compute(methods, n_steps=400_000, curve_seeds=5, sweep_seeds=5):
+    """Runs every method at its defaults and at each swept value (the rest at default), or loads the cached runs. All
+    sweep configs of a method on a problem run as one batch."""
+    curves, found, sweeps = {}, {}, {}
     for method in methods:
-        curves[method.name] = {problem: run(method, method.defaults, problem, n_steps, curve_seeds)
-                               for problem in PROBLEMS}
-        sweeps[method.name] = {
-            hparam: {value: {problem: run(method, {**method.defaults, hparam: value}, problem, n_steps, sweep_seeds)
-                             for problem in PROBLEMS}
-                     for value in sorted(set(values) | {method.defaults[hparam]})}
-            for hparam, values in method.sweep.items()}
-    return Results(methods, n_steps, curve_seeds, sweep_seeds, curves, sweeps)
+        swept = [(hparam, value) for hparam, values in method.sweep.items()
+                 for value in sorted(set(values) | {method.defaults[hparam]})]
+        configs = [{**method.defaults, hparam: value} for hparam, value in swept]
+        curves[method.name], found[method.name] = {}, {}
+        sweeps[method.name] = {hparam: {} for hparam in method.sweep}
+        for problem in PROBLEMS:
+            [(curves[method.name][problem], found[method.name][problem])] = run(
+                method, [method.defaults], problem, n_steps, curve_seeds)
+            for (hparam, value), (mse, _) in zip(swept, run(method, configs, problem, n_steps, sweep_seeds)):
+                sweeps[method.name][hparam].setdefault(value, {})[problem] = mse
+    return Results(methods, n_steps, curve_seeds, sweep_seeds, curves, found, sweeps)
 
 
 def problem_grid(title):
@@ -148,7 +182,6 @@ def problem_grid(title):
     axes = axes.ravel()
     for ax, problem in zip(axes, PROBLEMS):
         ax.set_title(problem)
-        ax.axhline(rmse_floor(problem), color='black', linestyle=':')
         ax.grid(True, alpha=0.4)
     return fig, axes[:len(PROBLEMS)], axes[len(PROBLEMS)]
 
@@ -161,27 +194,39 @@ def value_label(value):
     return f'{value:g}'
 
 
-def plot_learning_curves(results):
-    """One panel per problem, one line per method at its defaults. RMSE above twice zero_rmse is drawn at that limit."""
+def plot_curves(results, curves, title, ylabel, reference):
+    """One panel per problem, one line per method at its defaults, and a dotted line at reference(problem)."""
     n_seeds = results.curve_seeds
-    fig, axes, legend_ax = problem_grid(f'Learning Curves | Default Hyperparameters | {n_seeds} seeds')
+    fig, axes, legend_ax = problem_grid(f'{title} | Default Hyperparameters | {n_seeds} seeds')
     steps = (np.arange(N_BINS) + 0.5) * results.n_steps / N_BINS   # window centers
     for ax, problem in zip(axes, PROBLEMS):
-        top = 2 * zero_rmse(problem)
+        ax.axhline(reference(problem), color='black', linestyle=':')
         for method, color in zip(results.methods, COLORS):
-            rmse = np.sqrt(results.curves[method.name][problem])
-            rmse = np.nan_to_num(np.minimum(rmse, top), nan=top)
-            mean = rmse.mean(axis=0)
+            values = curves[method.name][problem]
+            mean = values.mean(axis=0)
             ax.plot(steps, mean, color=color, label=method.name)
             if n_seeds >= 30:
-                half_width = 1.96 * rmse.std(axis=0, ddof=1) / np.sqrt(n_seeds)
+                half_width = 1.96 * values.std(axis=0, ddof=1) / np.sqrt(n_seeds)
                 ax.fill_between(steps, mean - half_width, mean + half_width, color=color, alpha=0.2)
         ax.set_xlabel('Step')
-        ax.set_ylabel('RMSE')
+        ax.set_ylabel(ylabel)
     legend_ax.axis('off')
     legend_ax.legend(*axes[0].get_legend_handles_labels(), loc='center', fontsize=12)
     fig.tight_layout()
     plt.show()
+
+
+def plot_learning_curves(results):
+    """RMSE per window, with the RMSE floor dotted. RMSE above twice zero_rmse is drawn at that limit."""
+    rmse = {name: {problem: np.nan_to_num(np.minimum(np.sqrt(mse), 2 * zero_rmse(problem)), nan=2 * zero_rmse(problem))
+                   for problem, mse in curves.items()}
+            for name, curves in results.curves.items()}
+    plot_curves(results, rmse, 'Learning Curves', 'RMSE', rmse_floor)
+
+
+def plot_features_found(results):
+    """Features found per window (see features_found), with the number of signals dotted."""
+    plot_curves(results, results.found, 'Features Found', 'Features found', n_signals)
 
 
 def plot_sensitivity(results):
