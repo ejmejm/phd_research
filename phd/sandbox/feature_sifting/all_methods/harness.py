@@ -42,8 +42,7 @@ PROBLEMS = {
     'Flipping clean or noise': (FlippingCleanOrNoiseTask, {'n_learner_features': 20}, False),
     'Maturing flipping corrupted': (MaturingFlippingCorruptedTask, {}, False),
 }
-COLORS = ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple', 'tab:brown', 'tab:pink', 'tab:olive',
-          'tab:cyan', 'tab:gray']
+COLORS = [plt.cm.tab20(i) for i in range(20)]
 PROBLEM_MARKERS = ['o', 's', 'D', 'v', 'P']
 
 
@@ -211,7 +210,7 @@ def plot_curves(results, curves, title, ylabel, reference):
         ax.set_xlabel('Step')
         ax.set_ylabel(ylabel)
     legend_ax.axis('off')
-    legend_ax.legend(*axes[0].get_legend_handles_labels(), loc='center', fontsize=12)
+    legend_ax.legend(*axes[0].get_legend_handles_labels(), loc='center', fontsize=8)
     fig.tight_layout()
     plt.show()
 

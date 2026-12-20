@@ -43,6 +43,19 @@ Feature sifting in a two-layer network on parallel MNIST: every unit runs the CI
   adaptive bar, against SET, utility-pruning and DEEP R baselines.
 - `parallel_mnist_label_changes.ipynb` — the same, with one task's labels permuted every 500 steps.
 
+## benchmarks/
+Every method on five problems: Corrupted Signals, Distractor Signals, Maturing with Distractors, Flipping with
+Distractors and Maturing Corrupted Signals.
+
+- `v1/` — each method at its defaults, with one-parameter sensitivity sweeps and a leaderboard.
+- `v2/` — each method on the full grid of its sweep values, scored at the one config that is best over all problems.
+
+## utility_competition/
+Steps toward adaptive feature competition: step-size schedules, the initial step size, two copies, promotions.
+
+## all_methods/
+Temporary: every feature-sifting and unit-search method on the v1 benchmark.
+
 ## analysis/
 One- or two-feature toy problems (except `l1_jitter_bands`).
 
@@ -61,3 +74,4 @@ June work that the current methods no longer build on.
 - `utility_pruning.ipynb` — first vmapped utility-based pruning and adaptive pruning rate.
 - `confidence_pruning.ipynb` — first confidence-based pruning tests.
 - `cbp_lms_demo.py`, `algorithm.md` — numpy CBP + LMS demo; reservoir-index pruning spec.
+- `target_propagation/` — binary targets and gain rules for target propagation in LTU networks.
