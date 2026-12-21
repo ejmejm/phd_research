@@ -52,8 +52,7 @@ def compute(methods, n_steps=400_000, n_seeds=5):
 
 def rmse_table(results, name):
     """RMSE (mean over seeds, see harness.score) of each config on each problem, shape (problems, configs)."""
-    return np.array([[score(window_mse, stationary).mean() for window_mse in results.mse[name][problem]]
-                     for problem, (_, _, stationary) in PROBLEMS.items()])
+    return np.array([[score(window_mse).mean() for window_mse in results.mse[name][problem]] for problem in PROBLEMS])
 
 
 def score_table(results, name):
@@ -99,8 +98,8 @@ def plot_features_found(results):
                 'Features Found', 'Features found', n_signals)
 
 
-def plot_sensitivity(results, normalized_regret=False):
-    """Set normalized_regret=True to use the leaderboard score instead of RMSE.
+def plot_sensitivity(results, normalized=False):
+    """Set normalized=True to use the leaderboard score, the normalized excess RMSE, instead of RMSE.
 
     One figure per method with a sweep: one panel per swept hyperparameter, one line per problem (own marker,
     dashed if nonstationary). Each point is the best RMSE on that problem over the configs with that value of the swept
@@ -126,7 +125,7 @@ def plot_sensitivity(results, normalized_regret=False):
             for problem, row, marker in zip(PROBLEMS, table, PROBLEM_MARKERS):
                 rmse = np.array([min(r for r, config in zip(row, configs) if config[hparam] == value)
                                  for value in values])
-                plot_sensitivity_line(ax, problem, rmse, color, marker, best_idx, normalized_regret)
+                plot_sensitivity_line(ax, problem, rmse, color, marker, best_idx, normalized)
             ax.set_xticks(positions, [value_label(v) for v in values])
             ax.set_xlabel(hparam)
             ax.grid(True, alpha=0.4)

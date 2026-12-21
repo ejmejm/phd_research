@@ -5,6 +5,7 @@ A new feature may need time before it is useful, as when a network generates its
 
 from typing import Optional, Tuple
 
+import equinox as eqx
 import jax.numpy as jnp
 from jax import random
 from jaxtyping import Array, Bool, Float, Int
@@ -15,8 +16,12 @@ from .schedules import doubling_periods, mature
 
 
 class MaturingCleanOrNoiseTask(CleanOrNoiseSiftingTask):
-    """Clean-or-noise sifting where a copy of signal i matures from noise over maturation_periods[i] steps."""
+    """Clean-or-noise sifting where a copy of signal i matures from noise over maturation_periods[i] steps.
 
+    With soft_step the maturity follows a smootherstep in place of a line, so it rises very slowly at first.
+    """
+
+    soft_step: bool = eqx.field(static=True)
     maturation_periods: Int[Array, 'n_target_features']
     draw_step: Int[Array, 'n_learner_features']  # Step on which each slot's feature was drawn
 
@@ -28,12 +33,14 @@ class MaturingCleanOrNoiseTask(CleanOrNoiseSiftingTask):
         with_replacement: bool = False,
         target_noise_std: float = 1.0,
         first_maturation_exponent: int = 4,
+        soft_step: bool = False,
         key: Optional[random.PRNGKey] = None,
     ):
         super().__init__(
             n_target_features, n_learner_features, clean_prob, with_replacement,
             target_noise_std, key=key,
         )
+        self.soft_step = soft_step
         self.maturation_periods = doubling_periods(first_maturation_exponent, n_target_features)
         self.draw_step = jnp.zeros(n_learner_features, dtype=jnp.int32)
 
@@ -55,11 +62,11 @@ class MaturingCleanOrNoiseTask(CleanOrNoiseSiftingTask):
         target_output += random.normal(target_noise_key, ()) * self.target_noise_std
 
         # A clean slot mixes its signal with its own normal draw: (1 - c) x_i + c N(0, 1),
-        # with c falling linearly from 1 to 0 as the slot ages.
+        # with c falling from 1 to 0 as the slot ages.
         distractors = random.normal(distractor_key, (self.n_learner_features,))
         signals = mature(
             target_features[target_idxs], distractors,
-            self.step_idx - draw_step, self.maturation_periods[target_idxs],
+            self.step_idx - draw_step, self.maturation_periods[target_idxs], self.soft_step,
         )
         learner_features = jnp.where(is_clean, signals, distractors)
 

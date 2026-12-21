@@ -1,23 +1,37 @@
 """Feature-sifting methods for the benchmark. Each method is listed in METHODS with its defaults and sweep.
 
+Every Autostep method has the hyperparameter keep_step_sizes (see autostep_step). Its default is True.
+
 The harness vmaps over hyperparameter configs, so a hyperparameter can arrive in init as a traced scalar: keep it in an
 array field (not a static one) and out of Python control flow."""
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optax
 
 from phd.jax_core.optimizers.idbd import IDBDState, optax_idbd
 from phd.jax_core.utils import tree_replace
 from harness import Method
 
 
-def autostep_step(meta_step_size, w, opt_state, x, error):
-    """One Autostep step on the weights w, shape (1, n_features), of a linear prediction with this error."""
-    optimizer = optax_idbd(meta_lr=meta_step_size, autostep=True)   # the initial step size is in opt_state
-    updates, opt_state = optimizer.update((-error * x[None, :], x[None, :]), opt_state, w)
-    return optax.apply_updates(w, updates), opt_state
+def autostep_step(meta_step_size, keep_step_sizes, w, opt_state, x, error):
+    """One Autostep step on the weights w, shape (1, n_features), of a linear prediction with this error. Returns the
+    weights, the step sizes of this update, shape (n_features,), and the Autostep state.
+
+    On a step with sum(alpha x^2) > 1, Autostep divides the update by that sum. Standard Autostep also stores the
+    divided step sizes. With keep_step_sizes, the stored step sizes do not change, and they are at most 1.
+    """
+    alpha, h, v = jnp.exp(opt_state.beta[0]), opt_state.h[0], opt_state.v[0]
+    gradient = -error * x
+    meta_gradient = h * gradient
+    v = jnp.maximum(jnp.abs(meta_gradient), v + 1e-4 * alpha * x * x * (jnp.abs(meta_gradient) - v))
+    alpha *= jnp.exp(meta_step_size * jnp.where(v > 0, meta_gradient / v, 0.0))
+    alpha = jnp.where(keep_step_sizes, jnp.minimum(alpha, 1.0), alpha)
+    rate = alpha / jnp.maximum(1.0, jnp.sum(alpha * x * x))
+    w = w - rate * gradient
+    h = h * jnp.maximum(0.0, 1 - rate * x * x) + rate * gradient
+    stored = jnp.where(keep_step_sizes, alpha, rate)
+    return w, rate, opt_state._replace(beta=jnp.log(stored)[None], h=h[None], v=v[None])
 
 
 def init_autostep(step_size, w):
@@ -57,6 +71,7 @@ class CBP(eqx.Module):
     the median utility.
     """
     meta_step_size: jax.Array
+    keep_step_sizes: jax.Array
     replace_rate: jax.Array
     utility_decay: jax.Array
     w: jax.Array                # (1, n_features), the shape Autostep expects
@@ -69,6 +84,7 @@ class CBP(eqx.Module):
     def init(cls, hparams, n_features, key):
         w = jnp.zeros((1, n_features))
         return cls(meta_step_size=jnp.asarray(hparams['meta_step_size']),
+                   keep_step_sizes=jnp.asarray(hparams['keep_step_sizes']),
                    replace_rate=jnp.asarray(hparams['replace_rate']),
                    utility_decay=jnp.asarray(hparams['utility_decay']), w=w,
                    opt_state=init_autostep(hparams['step_size'], w), utility=jnp.zeros(n_features),
@@ -76,7 +92,8 @@ class CBP(eqx.Module):
 
     def step(self, x, y):
         error = y - jnp.sum(self.w[0] * x)
-        w, opt_state = autostep_step(self.meta_step_size, self.w, self.opt_state, x, error)
+        w, _, opt_state = autostep_step(self.meta_step_size, self.keep_step_sizes, self.w, self.opt_state, x,
+                                        error)
         utility = self.utility_decay * self.utility + (1 - self.utility_decay) * jnp.abs(w[0] * x)
 
         replace_budget = self.replace_budget + self.replace_rate * x.shape[0]
@@ -98,6 +115,7 @@ class UtilityCompetition(eqx.Module):
     the initial Autostep state, and utility, trend and age of 0.
     """
     meta_step_size: jax.Array
+    keep_step_sizes: jax.Array
     prune_fraction: jax.Array
     mature_age: jax.Array
     utility_decay: jax.Array
@@ -113,6 +131,7 @@ class UtilityCompetition(eqx.Module):
         w = jnp.zeros((1, n_features))
         zeros = jnp.zeros(n_features)
         return cls(meta_step_size=jnp.asarray(hparams['meta_step_size']),
+                   keep_step_sizes=jnp.asarray(hparams['keep_step_sizes']),
                    prune_fraction=jnp.asarray(hparams['prune_fraction']),
                    mature_age=jnp.asarray(hparams['mature_age']), utility_decay=jnp.asarray(hparams['utility_decay']),
                    w=w, opt_state=init_autostep(hparams['step_size'], w), utility=zeros, trend=zeros, age=zeros,
@@ -120,7 +139,8 @@ class UtilityCompetition(eqx.Module):
 
     def step(self, x, y):
         error = y - jnp.sum(self.w[0] * x)
-        w, opt_state = autostep_step(self.meta_step_size, self.w, self.opt_state, x, error)
+        w, _, opt_state = autostep_step(self.meta_step_size, self.keep_step_sizes, self.w, self.opt_state, x,
+                                        error)
 
         alpha = jnp.exp(opt_state.beta[0])
         contribution = jnp.abs(x) * (jnp.abs(w[0]) + jnp.abs(opt_state.h[0]))
@@ -150,6 +170,7 @@ class AutostepCI(eqx.Module):
     m = 0.
     """
     meta_step_size: jax.Array
+    keep_step_sizes: jax.Array
     noise_horizon: jax.Array
     w: jax.Array                # (1, n_features), the shape Autostep expects
     opt_state: IDBDState
@@ -162,13 +183,15 @@ class AutostepCI(eqx.Module):
     def init(cls, hparams, n_features, key):
         w = jnp.zeros((1, n_features))
         return cls(meta_step_size=jnp.asarray(hparams['meta_step_size']),
+                   keep_step_sizes=jnp.asarray(hparams['keep_step_sizes']),
                    noise_horizon=jnp.asarray(hparams['noise_horizon']), w=w,
                    opt_state=init_autostep(hparams['step_size'], w), noise=jnp.zeros(()), noise_weight=jnp.zeros(()),
                    log_immaturity=jnp.zeros(n_features), prune_mask=jnp.zeros(n_features, dtype=bool))
 
     def step(self, x, y):
         error = y - jnp.sum(self.w[0] * x)
-        w, opt_state = autostep_step(self.meta_step_size, self.w, self.opt_state, x, error)
+        w, _, opt_state = autostep_step(self.meta_step_size, self.keep_step_sizes, self.w, self.opt_state, x,
+                                        error)
         noise = self.noise + (error ** 2 - self.noise) / self.noise_horizon
         noise_weight = self.noise_weight + (1 - self.noise_weight) / self.noise_horizon
 
@@ -204,30 +227,17 @@ class AdaptiveUtilityCompetition(UtilityCompetition):
                    response_span=jnp.asarray(hparams['response_span']), utility_discount=jnp.ones(n_features),
                    credit=jnp.ones(n_features), gain_sum=jnp.zeros(()), error_sum=jnp.zeros(()))
 
-    def _autostep(self, x, error):
-        # Keep the learned step sizes. Normalize only the current update.
-        state = self.opt_state
-        alpha, h, v = jnp.exp(state.beta[0]), state.h[0], state.v[0]
-        gradient = -error * x
-        meta_gradient = h * gradient
-        v = jnp.maximum(jnp.abs(meta_gradient), v + 1e-4 * alpha * x * x * (jnp.abs(meta_gradient) - v))
-        alpha *= jnp.exp(self.meta_step_size * jnp.where(v > 0, meta_gradient / v, 0.0))
-        alpha = jnp.minimum(alpha, 1.0)
-        rate = alpha / jnp.maximum(1.0, jnp.sum(alpha * x * x))
-        w = self.w[0] - rate * gradient
-        h = h * jnp.maximum(0.0, 1 - rate * x * x) + rate * gradient
-        return w, rate, state._replace(beta=jnp.log(alpha)[None], h=h[None], v=v[None])
-
     def step(self, x, y):
         # Compare the original prediction with the prediction without each feature.
         contribution = self.w[0] * x
         error = y - jnp.sum(contribution)
         gain = jnp.dot(self.credit, contribution * (2 * error + contribution))
-        w, rate, opt_state = self._autostep(x, error)
+        w, rate, opt_state = autostep_step(self.meta_step_size, self.keep_step_sizes, self.w, self.opt_state, x,
+                                           error)
 
         discount = self.utility_decay * self.utility_discount
         utility_rate = (1 - self.utility_decay) / (1 - discount)
-        utility = (1 - utility_rate) * self.utility + utility_rate * jnp.abs(x) * jnp.abs(w)
+        utility = (1 - utility_rate) * self.utility + utility_rate * jnp.abs(x) * jnp.abs(w[0])
         trend = (1 - rate) * self.trend + rate * (utility - self.utility)
         age = (1 - rate) * self.age + rate
         rank = jnp.argsort(jnp.argsort(utility))
@@ -244,7 +254,7 @@ class AdaptiveUtilityCompetition(UtilityCompetition):
         credit = self.credit * (1 - 1 / self.credit_span) ** count
 
         restart = lambda value: jnp.where(prune_mask, 0.0, value)
-        return tree_replace(self, w=restart(w)[None], prune_mask=prune_mask,
+        return tree_replace(self, w=restart(w), prune_mask=prune_mask,
                             opt_state=reset_autostep(opt_state._replace(init_beta=init_beta), prune_mask),
                             utility=restart(utility), trend=restart(trend), age=restart(age),
                             utility_discount=jnp.where(prune_mask, 1.0, discount),
@@ -278,15 +288,13 @@ class PromotionUtilityCompetition(UtilityCompetition):
                    replacement_cost=jnp.asarray(hparams['lambda']),
                    filter_noise=jnp.asarray(hparams['filter_noise']), noise=jnp.zeros(()))
 
-    # Use the same normalized weight update as the gain rule, without its gain or credit state.
-    _autostep = AdaptiveUtilityCompetition._autostep
-
     def step(self, x, y):
         error = y - jnp.sum(self.w[0] * x)
-        w, rate, opt_state = self._autostep(x, error)
+        w, rate, opt_state = autostep_step(self.meta_step_size, self.keep_step_sizes, self.w, self.opt_state, x,
+                                           error)
         discount = self.utility_decay * self.utility_discount
         utility_rate = (1 - self.utility_decay) / (1 - discount)
-        utility = (1 - utility_rate) * self.utility + utility_rate * jnp.abs(x) * jnp.abs(w)
+        utility = (1 - utility_rate) * self.utility + utility_rate * jnp.abs(x) * jnp.abs(w[0])
         trend = (1 - rate) * self.trend + rate * (utility - self.utility)
         age = (1 - rate) * self.age + rate
         rank = jnp.argsort(jnp.argsort(utility))
@@ -304,7 +312,7 @@ class PromotionUtilityCompetition(UtilityCompetition):
         init_beta = jnp.log(1 / (x.size + dry))
 
         restart = lambda value: jnp.where(prune, 0., value)
-        return tree_replace(self, w=restart(w)[None], prune_mask=prune, dry=dry, noise=noise,
+        return tree_replace(self, w=restart(w), prune_mask=prune, dry=dry, noise=noise,
                             opt_state=reset_autostep(opt_state._replace(init_beta=init_beta), prune),
                             utility=restart(utility), trend=restart(trend), age=restart(age),
                             utility_discount=jnp.where(prune, 1., discount),
@@ -313,26 +321,33 @@ class PromotionUtilityCompetition(UtilityCompetition):
 
 AFC_DEFAULT_STEP_SIZE = 1 / 20
 AFC_STEP_SIZES = [2.0 ** e for e in range(-10, -4)] + [AFC_DEFAULT_STEP_SIZE]
+UTILITY_DECAYS = [0.9, 0.99, 0.999, 0.9999]
 
 METHODS = [
     Method('LMS', LMS, defaults={'step_size': 2.0 ** -6},
            sweep={'step_size': [2.0 ** e for e in range(-12, -1, 2)]}),
     Method('CBP + AutoStep', CBP,
-           defaults={'step_size': 2.0 ** -6, 'meta_step_size': 0.02, 'replace_rate': 1e-3, 'utility_decay': 0.999},
-           sweep={'replace_rate': [1e-2, 1e-3, 1e-4], 'step_size': [2.0 ** e for e in range(-10, -2)]}),
-    Method('Improvement protection + AutoStep', UtilityCompetition,
-           defaults={'step_size': 2.0 ** -6, 'meta_step_size': 0.02, 'prune_fraction': 0.5, 'mature_age': 0.5,
+           defaults={'step_size': 2.0 ** -6, 'meta_step_size': 0.02, 'keep_step_sizes': True, 'replace_rate': 1e-3,
                      'utility_decay': 0.999},
-           sweep={'mature_age': [0.25, 0.5, 0.75, 0.9], 'step_size': [2.0 ** e for e in range(-10, -2)]}),
+           sweep={'replace_rate': [1e-2, 1e-3, 1e-4], 'step_size': [2.0 ** e for e in range(-10, -2)],
+                  'utility_decay': UTILITY_DECAYS}),
+    Method('Improvement protection + AutoStep', UtilityCompetition,
+           defaults={'step_size': 2.0 ** -6, 'meta_step_size': 0.02, 'keep_step_sizes': True, 'prune_fraction': 0.5,
+                     'mature_age': 0.5, 'utility_decay': 0.999},
+           sweep={'mature_age': [0.25, 0.5, 0.75, 0.9], 'step_size': [2.0 ** e for e in range(-10, -2)],
+                  'utility_decay': UTILITY_DECAYS}),
     Method('AutoStep + CI on |w| + |h|', AutostepCI,
-           defaults={'step_size': 2.0 ** -6, 'meta_step_size': 0.02, 'noise_horizon': 1000.0},
+           defaults={'step_size': 2.0 ** -6, 'meta_step_size': 0.02, 'keep_step_sizes': True, 'noise_horizon': 1000.0},
            sweep={'step_size': [2.0 ** e for e in range(-10, -2)]}),
     Method('AFC with gain (proposed)', AdaptiveUtilityCompetition,
-           defaults={'step_size': AFC_DEFAULT_STEP_SIZE, 'meta_step_size': 0.02, 'prune_fraction': 0.5, 'mature_age': 0.5,
-                     'utility_decay': 0.999, 'credit_span': 50.0, 'response_span': 50.0},
-           sweep={'credit_span': [10.0, 50.0, 250.0], 'step_size': AFC_STEP_SIZES}),
+           defaults={'step_size': AFC_DEFAULT_STEP_SIZE, 'meta_step_size': 0.02, 'keep_step_sizes': True,
+                     'prune_fraction': 0.5, 'mature_age': 0.5, 'utility_decay': 0.999, 'credit_span': 50.0,
+                     'response_span': 50.0},
+           sweep={'credit_span': [10.0, 50.0, 250.0], 'step_size': AFC_STEP_SIZES, 'utility_decay': UTILITY_DECAYS}),
     Method('AFC with promotions (proposed)', PromotionUtilityCompetition,
-           defaults={'step_size': AFC_DEFAULT_STEP_SIZE, 'meta_step_size': 0.02, 'prune_fraction': 0.5, 'mature_age': 0.5,
-                     'utility_decay': 0.999, 'lambda': 1.0, 'filter_noise': True},
-           sweep={'lambda': [0.25, 1.0, 4.0, 16.0], 'filter_noise': [False, True], 'step_size': AFC_STEP_SIZES}),
+           defaults={'step_size': AFC_DEFAULT_STEP_SIZE, 'meta_step_size': 0.02, 'keep_step_sizes': True,
+                     'prune_fraction': 0.5, 'mature_age': 0.5, 'utility_decay': 0.999, 'lambda': 1.0,
+                     'filter_noise': True},
+           sweep={'lambda': [0.25, 1.0, 4.0, 16.0], 'filter_noise': [False, True], 'step_size': AFC_STEP_SIZES,
+                  'utility_decay': UTILITY_DECAYS}),
 ]

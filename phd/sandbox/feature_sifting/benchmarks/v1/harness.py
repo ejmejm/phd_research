@@ -1,4 +1,5 @@
 """Benchmark harness: runs feature-sifting methods on the five sifting problems and plots them.
+`compute(..., extended=True)` adds the extended problems.
 
 A method is an `eqx.Module` with
 - `init(hparams, n_features, key) -> method`
@@ -9,8 +10,9 @@ Results are cached in `results/`, keyed by the method's source code, its hyperpa
 the number of steps and the number of seeds.
 
 `compute` runs (or loads) everything; the plot and leaderboard functions only read its `Results`.
-The leaderboard scores a method on each problem as (RMSE - floor) / (zero RMSE - floor): 0 at the RMSE floor (the target
-noise std) and 1 at the RMSE of always predicting 0, the target mean.
+The leaderboard scores a method on each problem by its normalized excess RMSE over all steps,
+(RMSE - floor) / (zero RMSE - noise std): 0 at the RMSE floor and 1 at the RMSE of always predicting 0, the target
+mean. The RMSE floor is the target noise std, except on Only Distractors, where it is the zero RMSE.
 """
 
 import hashlib
@@ -32,7 +34,6 @@ from phd.jax_core.tasks.feature_sifting import (
 
 RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
 N_BINS = 100            # learning curves are means over N_BINS equal windows
-FINAL_FRACTION = 0.1    # nonstationary problems are scored on the last 10% of steps
 
 # name: (task class, task arguments, stationary). Each learner has 20 slots, twice the 10 signals.
 PROBLEMS = {
@@ -42,9 +43,18 @@ PROBLEMS = {
     'Flipping with Distractors': (FlippingCleanOrNoiseTask, {'n_learner_features': 20}, False),
     'Maturing Corrupted Signals': (MaturingFlippingCorruptedTask, {}, False),
 }
+# Run only with compute(..., extended=True).
+EXTENDED_PROBLEMS = {
+    # The maturity of a signal follows a smootherstep over 2^(6 + i) steps, in place of a line over 2^(4 + i) steps.
+    'Slow Maturing with Distractors': (
+        MaturingCleanOrNoiseTask, {'n_learner_features': 20, 'first_maturation_exponent': 6, 'soft_step': True}, True),
+    # No draw is ever a signal, so the best prediction is 0, the target mean.
+    'Only Distractors': (CleanOrNoiseSiftingTask, {'clean_prob': 0.0}, True),
+}
+ALL_PROBLEMS = {**PROBLEMS, **EXTENDED_PROBLEMS}
 COLORS = ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple', 'tab:brown', 'tab:pink', 'tab:olive',
           'tab:cyan', 'tab:gray']
-PROBLEM_MARKERS = ['o', 's', 'D', 'v', 'P']
+PROBLEM_MARKERS = ['o', 's', 'D', 'v', 'P', '^', 'X']
 
 
 @dataclass
@@ -84,7 +94,7 @@ def run(method, configs, problem, n_steps, n_seeds):
     The uncached configs run as one batch, vmapped over configs and seeds. A hyperparameter that differs between them
     reaches init as a traced scalar.
     """
-    task_cls, task_kwargs, _ = PROBLEMS[problem]
+    task_cls, task_kwargs, _ = ALL_PROBLEMS[problem]
     paths = []
     for hparams in configs:
         key = {'source': method_source(method.cls), 'hparams': hparams, 'problem': problem,
@@ -123,38 +133,42 @@ def run(method, configs, problem, n_steps, n_seeds):
     return [(np.load(path)['window_mse'], np.load(path)['window_found']) for path in paths]
 
 
-def score(window_mse, stationary):
-    """RMSE of each seed over all steps (stationary) or over the last FINAL_FRACTION of steps (nonstationary)."""
-    windows = window_mse if stationary else window_mse[:, -int(N_BINS * FINAL_FRACTION):]
-    return np.sqrt(windows.mean(axis=1))
+def score(window_mse):
+    """RMSE of each seed over all steps."""
+    return np.sqrt(window_mse.mean(axis=1))
+
+
+def make_task(problem):
+    task_cls, task_kwargs, _ = ALL_PROBLEMS[problem]
+    return task_cls(**task_kwargs)
 
 
 def zero_rmse(problem):
     """RMSE of always predicting 0: the target is a sum of n_target standard normals with weights +-1, plus noise."""
-    task_cls, task_kwargs, _ = PROBLEMS[problem]
-    task = task_cls(**task_kwargs)
+    task = make_task(problem)
     return np.sqrt(task.n_target_features + task.target_noise_std ** 2)
 
 
 def n_signals(problem):
-    task_cls, task_kwargs, _ = PROBLEMS[problem]
-    return task_cls(**task_kwargs).n_target_features
+    return make_task(problem).n_target_features
 
 
 def rmse_floor(problem):
-    task_cls, task_kwargs, _ = PROBLEMS[problem]
-    return task_cls(**task_kwargs).target_noise_std
+    """The lowest reachable RMSE: the target noise std, or zero_rmse if no draw is ever a signal."""
+    task = make_task(problem)
+    return zero_rmse(problem) if getattr(task, 'clean_prob', 1) == 0 else task.target_noise_std
 
 
 def normalized_score(rmse, problem):
-    """The leaderboard scale. Zero is the noise floor and one is the zero predictor."""
-    floor = rmse_floor(problem)
-    return (rmse - floor) / (zero_rmse(problem) - floor)
+    """The normalized excess RMSE, the leaderboard scale. Zero is the RMSE floor. One unit is the distance from the
+    target noise std to the zero predictor, so one is the zero predictor wherever the floor is the noise std."""
+    return (rmse - rmse_floor(problem)) / (zero_rmse(problem) - make_task(problem).target_noise_std)
 
 
 @dataclass
 class Results:
     methods: list
+    problems: list  # problem names
     n_steps: int
     curve_seeds: int
     sweep_seeds: int
@@ -163,9 +177,10 @@ class Results:
     sweeps: dict    # method name: {hparam: {value: {problem: MSE per window, shape (sweep seeds, N_BINS)}}}
 
 
-def compute(methods, n_steps=400_000, curve_seeds=5, sweep_seeds=5):
+def compute(methods, n_steps=400_000, curve_seeds=5, sweep_seeds=5, extended=False):
     """Runs every method at its defaults and at each swept value (the rest at default), or loads the cached runs. All
-    sweep configs of a method on a problem run as one batch."""
+    sweep configs of a method on a problem run as one batch. Set extended=True to add EXTENDED_PROBLEMS."""
+    problems = list(ALL_PROBLEMS if extended else PROBLEMS)
     curves, found, sweeps = {}, {}, {}
     for method in methods:
         swept = [(hparam, value) for hparam, values in method.sweep.items()
@@ -173,23 +188,24 @@ def compute(methods, n_steps=400_000, curve_seeds=5, sweep_seeds=5):
         configs = [{**method.defaults, hparam: value} for hparam, value in swept]
         curves[method.name], found[method.name] = {}, {}
         sweeps[method.name] = {hparam: {} for hparam in method.sweep}
-        for problem in PROBLEMS:
+        for problem in problems:
             [(curves[method.name][problem], found[method.name][problem])] = run(
                 method, [method.defaults], problem, n_steps, curve_seeds)
             for (hparam, value), (mse, _) in zip(swept, run(method, configs, problem, n_steps, sweep_seeds)):
                 sweeps[method.name][hparam].setdefault(value, {})[problem] = mse
-    return Results(methods, n_steps, curve_seeds, sweep_seeds, curves, found, sweeps)
+    return Results(methods, problems, n_steps, curve_seeds, sweep_seeds, curves, found, sweeps)
 
 
-def problem_grid(title):
-    """A 2 x 3 grid with one panel per problem; returns the figure and the axes in PROBLEMS order plus the spare."""
-    fig, axes = plt.subplots(2, 3, figsize=(14, 7.5))
+def problem_grid(title, problems=PROBLEMS):
+    """A grid of two rows with one panel per problem and a spare; returns the figure, the problem axes and the spare."""
+    n_cols = len(problems) // 2 + 1
+    fig, axes = plt.subplots(2, n_cols, figsize=(14 / 3 * n_cols, 7.5))
     fig.suptitle(title, fontsize=14)
     axes = axes.ravel()
-    for ax, problem in zip(axes, PROBLEMS):
+    for ax, problem in zip(axes, problems):
         ax.set_title(problem)
         ax.grid(True, alpha=0.4)
-    return fig, axes[:len(PROBLEMS)], axes[len(PROBLEMS)]
+    return fig, axes[:len(problems)], axes[len(problems)]
 
 
 def value_label(value):
@@ -205,9 +221,9 @@ def value_label(value):
 def plot_curves(results, curves, title, ylabel, reference):
     """One panel per problem, one line per method at its defaults, and a dotted line at reference(problem)."""
     n_seeds = results.curve_seeds
-    fig, axes, legend_ax = problem_grid(f'{title} | Default Hyperparameters | {n_seeds} seeds')
+    fig, axes, legend_ax = problem_grid(f'{title} | Default Hyperparameters | {n_seeds} seeds', results.problems)
     steps = (np.arange(N_BINS) + 0.5) * results.n_steps / N_BINS   # window centers
-    for ax, problem in zip(axes, PROBLEMS):
+    for ax, problem in zip(axes, results.problems):
         ax.axhline(reference(problem), color='black', linestyle=':')
         for method, color in zip(results.methods, COLORS):
             values = curves[method.name][problem]
@@ -237,28 +253,27 @@ def plot_features_found(results):
     plot_curves(results, results.found, 'Features Found', 'Features found', n_signals)
 
 
-def plot_sensitivity_line(ax, problem, rmse, color, marker, highlight, normalized_regret):
+def plot_sensitivity_line(ax, problem, rmse, color, marker, highlight, normalized):
     """Use the same RMSE clipping limit and marker conventions in both benchmarks."""
     top = 2 * zero_rmse(problem)
     clipped = ~(rmse <= top)  # Also catches NaN.
     values = np.where(clipped, top, rmse)
-    if normalized_regret:
+    if normalized:
         values = normalized_score(values, problem)
-    stationary = PROBLEMS[problem][2]
-    window = 'all steps' if stationary else f'last {FINAL_FRACTION:.0%}'
+    stationary = ALL_PROBLEMS[problem][2]
     positions = np.arange(len(values))
     ax.plot(positions, values, color=color, linestyle='-' if stationary else '--', marker=marker,
-            markersize=6, zorder=1, label=f'{problem} ({window})')
+            markersize=6, zorder=1, label=problem)
     ax.scatter(positions[clipped], values[clipped], marker=marker, s=36, facecolors='white',
                edgecolors=color, zorder=2)
     ax.scatter(highlight, values[highlight], marker=marker, s=64, edgecolors='black', zorder=3,
                facecolors='white' if clipped[highlight] else color)
-    ax.axhline(0 if normalized_regret else rmse_floor(problem), color='black', linestyle=':')
-    ax.set_ylabel('Normalized regret' if normalized_regret else 'RMSE')
+    ax.axhline(0 if normalized else rmse_floor(problem), color='black', linestyle=':')
+    ax.set_ylabel('Normalized excess RMSE' if normalized else 'RMSE')
 
 
-def plot_sensitivity(results, normalized_regret=False):
-    """Set normalized_regret=True to use the leaderboard score instead of RMSE.
+def plot_sensitivity(results, normalized=False):
+    """Set normalized=True to use the leaderboard score, the normalized excess RMSE, instead of RMSE.
 
     One figure per method with a sweep: one panel per swept hyperparameter, one line per problem (own marker,
     dashed if nonstationary). A larger black-edged point marks the default value, and a hollow point a value whose RMSE
@@ -277,9 +292,9 @@ def plot_sensitivity(results, normalized_regret=False):
             values = list(runs)
             positions = np.arange(len(values))
             default_idx = values.index(method.defaults[hparam])
-            for problem, marker in zip(PROBLEMS, PROBLEM_MARKERS):
-                rmse = np.array([score(runs[value][problem], PROBLEMS[problem][2]).mean() for value in values])
-                plot_sensitivity_line(ax, problem, rmse, color, marker, default_idx, normalized_regret)
+            for problem, marker in zip(results.problems, PROBLEM_MARKERS):
+                rmse = np.array([score(runs[value][problem]).mean() for value in values])
+                plot_sensitivity_line(ax, problem, rmse, color, marker, default_idx, normalized)
             ax.set_xticks(positions, [value_label(v) for v in values])
             ax.set_xlabel(hparam)
             ax.grid(True, alpha=0.4)
@@ -289,15 +304,21 @@ def plot_sensitivity(results, normalized_regret=False):
         plt.show()
 
 
-def leaderboard(results):
-    """Prints the methods ranked by their mean score over problems at default hyperparameters (lower is better)."""
+def leaderboard_scores(results):
+    """Each method's mean score over problems at default hyperparameters (lower is better)."""
     scores = {}
     for method in results.methods:
         problem_scores = []
-        for problem, (_, _, stationary) in PROBLEMS.items():
-            rmse = np.nan_to_num(score(results.curves[method.name][problem], stationary).mean(), nan=np.inf)
+        for problem in results.problems:
+            rmse = np.nan_to_num(score(results.curves[method.name][problem]).mean(), nan=np.inf)
             problem_scores.append(normalized_score(rmse, problem))
         scores[method.name] = np.mean(problem_scores)
+    return scores
+
+
+def leaderboard(results):
+    """Prints the methods ranked by leaderboard_scores."""
+    scores = leaderboard_scores(results)
     width = max(len(name) for name in scores)
     print(f'Rank  {"Method":<{width}}  Score')
     for rank, name in enumerate(sorted(scores, key=scores.get), 1):
