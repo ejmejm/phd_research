@@ -93,6 +93,7 @@ class CleanOrNoiseSiftingTask(eqx.Module):
         with_replacement: bool = False,
         target_noise_std: float = 1.0,
         flip_period: int = -1,
+        halving_weights: bool = False,
         key: Optional[random.PRNGKey] = None,
     ):
         """
@@ -109,6 +110,8 @@ class CleanOrNoiseSiftingTask(eqx.Module):
             target_noise_std: Standard deviation of the observation noise on the target output
             flip_period: If > 0, the sign of one randomly chosen target weight is flipped every
                 `flip_period` steps (including the first). Disabled when <= 0.
+            halving_weights: If True, the magnitude of target weight i is 2^-i in place of 1.
+                `mse_floor` and `baseline_mse` then do not hold, because they assume unit magnitudes.
             key: PRNG key for the initial candidates, the teacher, and every redraw
         """
         assert 0.0 <= clean_prob <= 1.0, f"clean_prob ({clean_prob}) must be a probability!"
@@ -137,6 +140,8 @@ class CleanOrNoiseSiftingTask(eqx.Module):
 
         # Target weights, random -1 or +1
         self.weights = random.bernoulli(weight_key, 0.5, (self.n_target_features,)) * 2.0 - 1.0
+        if halving_weights:
+            self.weights = self.weights * 0.5 ** jnp.arange(self.n_target_features)
 
     @property
     def input_variance(self) -> float:

@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.ticker import EngFormatter
 
 from phd.jax_core.tasks.feature_sifting import (
     CleanOrNoiseSiftingTask, FeatureSiftingTask, FlippingCleanOrNoiseTask, MaturingCleanOrNoiseTask,
@@ -50,11 +51,14 @@ EXTENDED_PROBLEMS = {
         MaturingCleanOrNoiseTask, {'n_learner_features': 20, 'first_maturation_exponent': 6, 'soft_step': True}, True),
     # No draw is ever a signal, so the best prediction is 0, the target mean.
     'Only Distractors': (CleanOrNoiseSiftingTask, {'clean_prob': 0.0}, True),
+    # Distractor Signals with target weight magnitudes 1, 1/2, 1/4, ..., 1/512.
+    'Halving Weights with Distractors': (
+        CleanOrNoiseSiftingTask, {'clean_prob': 0.01, 'halving_weights': True}, True),
 }
 ALL_PROBLEMS = {**PROBLEMS, **EXTENDED_PROBLEMS}
 COLORS = ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple', 'tab:brown', 'tab:pink', 'tab:olive',
           'tab:cyan', 'tab:gray']
-PROBLEM_MARKERS = ['o', 's', 'D', 'v', 'P', '^', 'X']
+PROBLEM_MARKERS = ['o', 's', 'D', 'v', 'P', '^', 'X', '*']
 
 
 @dataclass
@@ -144,9 +148,9 @@ def make_task(problem):
 
 
 def zero_rmse(problem):
-    """RMSE of always predicting 0: the target is a sum of n_target standard normals with weights +-1, plus noise."""
+    """RMSE of always predicting 0: the target is a weighted sum of standard normals, plus noise."""
     task = make_task(problem)
-    return np.sqrt(task.n_target_features + task.target_noise_std ** 2)
+    return np.sqrt(float(jnp.sum(task.weights ** 2)) + task.target_noise_std ** 2)
 
 
 def n_signals(problem):
@@ -197,14 +201,18 @@ def compute(methods, n_steps=400_000, curve_seeds=5, sweep_seeds=5, extended=Fal
 
 
 def problem_grid(title, problems=PROBLEMS):
-    """A grid of two rows with one panel per problem and a spare; returns the figure, the problem axes and the spare."""
-    n_cols = len(problems) // 2 + 1
-    fig, axes = plt.subplots(2, n_cols, figsize=(14 / 3 * n_cols, 7.5))
+    """A grid of three columns with one panel per problem and a spare; returns the figure, the problem axes and the
+    spare."""
+    n_rows = len(problems) // 3 + 1
+    fig, axes = plt.subplots(n_rows, 3, figsize=(14, 3.75 * n_rows))
     fig.suptitle(title, fontsize=14)
     axes = axes.ravel()
     for ax, problem in zip(axes, problems):
         ax.set_title(problem)
         ax.grid(True, alpha=0.4)
+        ax.xaxis.set_major_formatter(EngFormatter(sep=''))  # steps as 100k
+    for ax in axes[len(problems) + 1:]:     # the other empty panels of the last row
+        ax.axis('off')
     return fig, axes[:len(problems)], axes[len(problems)]
 
 
