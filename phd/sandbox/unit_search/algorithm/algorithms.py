@@ -110,7 +110,7 @@ class Algorithm(eqx.Module):
 
         def learn_connection_period(network, key):
             network, squared_errors = jax.lax.scan(
-                lambda network, key: self.learn_step(network, *problem.sample(key)), network,
+                lambda network, key: self.learn_step(network, *problem.sample(key, network.step)), network,
                 jax.random.split(key, self.connection_period))
             network = self.change_connections(network)
             return network, (squared_errors.reshape(-1, self.window).mean(1), self.sizes(network))

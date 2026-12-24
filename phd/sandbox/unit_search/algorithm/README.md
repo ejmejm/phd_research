@@ -12,6 +12,8 @@ change that shows why the new rule is needed.
 4. Learning speed (`../learning_speed/`): a new LTU's bias starts at the new-weight step size, as its input
    weights do.
 5. [Connection slots](5_connection_slots.ipynb) compares the candidate test with original fast bias and budget-matched fast bias. The [auxiliary notebook](auxiliary_results/5_connection_slots.ipynb) keeps the nine earlier comparisons.
+6. [Flipping output weights](6_flipping_output_weights.ipynb): notebook 5's candidate test against the utility
+   competition of `../multi_mnist/`, on notebook 5's target with one random output weight flipped every 5 steps.
 
 **Code.** `algorithms.py` has one equinox class per step, and the static fields of each class are its
 hyperparameters. The base class `Algorithm` holds network Autostep (`learn_step`) and the main loop (`run`), which

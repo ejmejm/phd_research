@@ -52,7 +52,7 @@ def plot(rmse, problem, title, window=1_000):
     outputs' noise stds."""
     floor = np.sqrt(np.mean(np.square(problem.noise_std)))
     fig, ax = plt.subplots(figsize=(9, 5), layout='constrained')
-    for (label, values), color in zip(rmse.items(), ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple']):
+    for (label, values), color in zip(rmse.items(), ['tab:red', 'tab:blue', 'tab:green', 'tab:orange', 'tab:purple', 'tab:brown']):
         steps = (np.arange(values.shape[1]) + 1) * window
         ax.plot(steps / 1000, values.mean(0), color=color, lw=1, label=label)
     ax.axhline(floor, color='black', ls=':', label='noise: the lowest RMSE possible')

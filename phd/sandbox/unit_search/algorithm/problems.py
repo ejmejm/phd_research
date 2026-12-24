@@ -1,8 +1,8 @@
-"""The problems of the meta progression. Each has `n_inputs`, `n_outputs`, `noise_std` and `sample(key) -> (x, y)`."""
+"""The problems of the meta progression. Each has `n_inputs`, `n_outputs`, `noise_std` and `sample(key, step) -> (x, y)`."""
 
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, ArrayLike, Float, PRNGKeyArray
+from jaxtyping import Array, ArrayLike, Float, Int, PRNGKeyArray
 
 
 class SparseTargetNetwork:
@@ -62,8 +62,9 @@ class SparseTargetNetwork:
             bits = jnp.where(self.depth == d, (z > self.threshold).astype(jnp.float32), bits)
         return self.signal * (self.output_w @ bits - self.output_mean) / self.output_std
 
-    def sample(self, key: PRNGKeyArray) -> tuple[Float[Array, 'inputs'], Float[Array, 'outputs']]:
-        """One example: standard normal inputs, and the outputs plus noise."""
+    def sample(self, key: PRNGKeyArray, step: Int[Array, ''] | None = None
+               ) -> tuple[Float[Array, 'inputs'], Float[Array, 'outputs']]:
+        """One example: standard normal inputs, and the outputs plus noise. The target does not change with the step."""
         x_key, noise_key = jax.random.split(key)
         x = jax.random.normal(x_key, (self.n_inputs,))
         return x, self.outputs(x) + self.noise_std * jax.random.normal(noise_key, (self.n_outputs,))
@@ -99,7 +100,8 @@ class SignLTUTarget:
         bits = jnp.where((x[self.reads] * self.hidden_w).sum(1) > 0, 1.0, -1.0)
         return (bits @ self.output_w)[None]
 
-    def sample(self, key: PRNGKeyArray) -> tuple[Float[Array, 'inputs'], Float[Array, 'outputs']]:
+    def sample(self, key: PRNGKeyArray, step: Int[Array, ''] | None = None
+               ) -> tuple[Float[Array, 'inputs'], Float[Array, 'outputs']]:
         """One example: standard normal inputs, and the output plus noise."""
         x_key, noise_key = jax.random.split(key)
         x = jax.random.normal(x_key, (self.n_inputs,))
